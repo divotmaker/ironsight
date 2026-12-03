@@ -524,7 +524,8 @@ mode for `camera::WARMUP` again (counted from when the alignment preset took
 the camera out of Fusion).
 
 The FRP driver does this with `MevoAction::StartAlignment` and
-`MevoAction::StopAlignment` (see the `driver` module docs).
+`MevoAction::StopAlignment` (see the `driver` module docs) on the Mevo+ and
+the Mevo Gen2; the Gen2 hasn't yet been confirmed on hardware.
 
 ### Minimal camera setup
 

@@ -2386,15 +2386,47 @@ fn alignment_in_fusion_mode_keeps_the_standard_mode_warmup() {
     }
 }
 
-/// Alignment doesn't apply to a Mevo Gen2, an Xi or an X2: an action logs so
-/// and sends nothing.
+/// A Mevo Gen2 aligns like a Mevo+: starting sends the alignment config and
+/// leaves the device disarmed; stopping sends the standard config and arms.
+#[test]
+fn alignment_on_a_mevo_gen2_streams_disarmed_then_restores_and_arms() {
+    let mut run = Run::new();
+    let mut mevo = driver(Config::default());
+    let device = FakeDevice::mevo_gen2();
+    let mut session = run
+        .connect(&mut mevo, device.clone(), full())
+        .expect("connect");
+    run.armed(&mut session);
+
+    let mark = device.sent().len();
+    run.action(&mut session, MevoAction::StartAlignment);
+    run.poll_until(
+        &mut session,
+        |e| matches!(e, DeviceEvent::Log(Level::Info, l) if l.starts_with("device configured")),
+    );
+    assert_eq!(
+        cam_configs(&device, mark),
+        [CamConfig::alignment_preset().encode()]
+    );
+    assert_eq!(arm_states(&device, mark), [vec![0x01, 0x00]]);
+    assert_eq!(status(&run.events).blockers, ["not_armed"]);
+
+    let mark = device.sent().len();
+    run.action(&mut session, MevoAction::StopAlignment);
+    run.armed(&mut session);
+    assert_eq!(
+        cam_configs(&device, mark),
+        [CamConfig::warmup_preset().encode()]
+    );
+    assert_eq!(arm_states(&device, mark), [vec![0x01, 0x01]]);
+    assert_eq!(warns(&run.events, "camera"), Vec::<&str>::new());
+}
+
+/// Alignment doesn't apply to an Xi or an X2: an action logs so and sends
+/// nothing.
 #[test]
 fn alignment_does_not_apply_to_other_models() {
-    for (device, name) in [
-        (FakeDevice::mevo_gen2(), "Mevo Gen2"),
-        (FakeDevice::xi(), "Xi"),
-        (FakeDevice::x2(), "X2"),
-    ] {
+    for (device, name) in [(FakeDevice::xi(), "Xi"), (FakeDevice::x2(), "X2")] {
         let mut run = Run::new();
         let mut mevo = driver(Config::default());
         let mut session = run

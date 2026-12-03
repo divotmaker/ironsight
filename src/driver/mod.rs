@@ -37,8 +37,9 @@
 //!   the device's free text (0xE3) and DSP debug output (0xF0) never become
 //!   raw frames; they go to the host's audit log as hex trace lines.
 //!
-//! On a Mevo+, the host can aim the device by its camera's live video
-//! ([`MevoAction`], handled by [`FrpSession::action`]):
+//! On a Mevo+ or a Mevo Gen2, the host can aim the device by its camera's
+//! live video ([`MevoAction`], handled by [`FrpSession::action`]); the Gen2
+//! hasn't yet been confirmed on hardware:
 //!
 //! - [`MevoAction::StartAlignment`] disarms the device (the `not_armed`
 //!   blocker) and sends [`CamConfig::alignment_preset`], which streams the
@@ -54,7 +55,7 @@
 //!   over.
 //!
 //! Starting while aligning and stopping while not aligning do nothing. On a
-//! Mevo Gen2, an Xi or an X2 an action logs that alignment doesn't apply.
+//! Xi or an X2 an action logs that alignment doesn't apply.
 //!
 //! The session ends with an error when the device closes the connection, an
 //! operation times out, or no message arrives for 10 seconds. The host
@@ -158,10 +159,12 @@ impl From<Stopped> for Error {
 }
 
 /// The driver's device-specific operations ([`FrpDriver::Action`]): aiming
-/// a Mevo+ by its camera's live video. See the [module docs](self).
+/// a Mevo+ or a Mevo Gen2 by its camera's live video. See the
+/// [module docs](self).
 ///
-/// Alignment applies to the Mevo+ only; on any other model an action logs
-/// that it doesn't apply and does nothing.
+/// Alignment applies to the Mevo+ and the Mevo Gen2 (not yet confirmed on a
+/// Gen2); on any other model an action logs that it doesn't apply and does
+/// nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MevoAction {
@@ -769,9 +772,10 @@ impl<S: Read + Write> MevoSession<S> {
         now.saturating_duration_since(self.standard_since) >= camera::WARMUP
     }
 
-    /// Whether alignment applies to the device: a Mevo+.
+    /// Whether alignment applies to the device: a Mevo+ or a Mevo Gen2.
     fn aligns(&self) -> bool {
-        self.model == DeviceModel::Mevo && self.gen_ == Some(DeviceGen::MevoPlus)
+        self.model == DeviceModel::Mevo
+            && matches!(self.gen_, Some(DeviceGen::MevoPlus | DeviceGen::Gen2))
     }
 
     /// Bring the device to the alignment the host last asked for. Starting
@@ -1164,7 +1168,8 @@ impl<S: Read + Write> FrpSession for MevoSession<S> {
         Ok(())
     }
 
-    /// Start or stop alignment ([`MevoAction`]) on a Mevo+; the next
+    /// Start or stop alignment ([`MevoAction`]) on a Mevo+ or a Mevo Gen2
+    /// (not yet confirmed on a Gen2); the next
     /// [`step`](Self::step) sends what it takes. Starting while aligning
     /// and stopping while not aligning do nothing. On any other model it
     /// logs that alignment doesn't apply.
