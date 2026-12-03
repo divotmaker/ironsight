@@ -72,7 +72,7 @@ use std::time::{Duration, Instant};
 use flightrelay::config::{ConfigError, DriverConfig};
 use flightrelay::driver::{
     Activity, ConnectCtx, DeviceIdentity, DeviceStatus, DriverInfo, Events, FrpDriver, FrpSession,
-    IDLE, Level, Live, NoAction, RawProfile, ShotIds, Stopped, TurnHints,
+    IDLE, Level, Live, RawProfile, ShotIds, Stopped, TurnHints,
 };
 use flightrelay::{ClubData, Launch, blockers};
 use flightrelay::{Mode, RawDir, RawFrame, Severity, ShotKey, Source};
@@ -138,6 +138,23 @@ impl From<Stopped> for Error {
     }
 }
 
+/// The driver's device-specific operations ([`FrpDriver::Action`]): aiming
+/// a Mevo+ by its camera's live video. See the [module docs](self).
+///
+/// Alignment applies to the Mevo+ only; on any other model an action logs
+/// that it doesn't apply and does nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MevoAction {
+    /// Disarm the device and stream the camera at 20 fps
+    /// ([`CamConfig::alignment_preset`]). The device stays disarmed until
+    /// [`StopAlignment`](Self::StopAlignment). Does nothing while aligning.
+    StartAlignment,
+    /// Put back the camera configuration the session's camera mode calls
+    /// for, then arm. Does nothing while not aligning.
+    StopAlignment,
+}
+
 /// The FlightScope driver. See the [module docs](self).
 #[derive(Debug)]
 pub struct Mevo {
@@ -149,7 +166,7 @@ pub struct Mevo {
 impl FrpDriver for Mevo {
     type Config = Config;
     type Error = Error;
-    type Action = NoAction;
+    type Action = MevoAction;
     type Session = MevoSession<TcpStream>;
 
     // The default STOP_WAIT holds: the TCP connect gives up at once on a
@@ -284,19 +301,18 @@ impl Mevo {
 
         let identity = identity(&handshake, addr);
         let model = handshake.model;
-        let level = LevelLimits::for_device(
-            model,
-            handshake
-                .dsp
-                .hw_info
-                .as_ref()
-                .map(crate::protocol::handshake::DspQueryResp::device_gen),
-        );
+        let gen_ = handshake
+            .dsp
+            .hw_info
+            .as_ref()
+            .map(crate::protocol::handshake::DspQueryResp::device_gen);
+        let level = LevelLimits::for_device(model, gen_);
         let mode = ctx.hints().mode.unwrap_or(Mode::Full);
         let mut session = MevoSession {
             client,
             identity,
             model,
+            gen_,
             level,
             config: self.config.clone(),
             spin_source: self.spin_source.clone(),
@@ -306,8 +322,11 @@ impl Mevo {
             mode,
             pending_mode: None,
             shot: None,
-            pending_fusion_cam: None,
-            session_start: now,
+            fusion_cam: None,
+            fusion_on: false,
+            standard_since: now,
+            align_wanted: false,
+            aligning: false,
             last_event: now,
             status: DeviceStatus::not_armed(),
         };
@@ -489,6 +508,8 @@ pub struct MevoSession<S: Read + Write> {
     client: BinaryClient<S>,
     identity: DeviceIdentity,
     model: DeviceModel,
+    /// A Mevo's generation, when the handshake identifies it.
+    gen_: Option<DeviceGen>,
     /// The model's tilt and roll ranges, when the model has known ones.
     level: Option<LevelLimits>,
     config: Config,
@@ -501,9 +522,20 @@ pub struct MevoSession<S: Read + Write> {
     /// A mode change waiting for the device to be idle.
     pending_mode: Option<Mode>,
     shot: Option<Shot>,
-    /// The Fusion camera config, applied once the camera has warmed up.
-    pending_fusion_cam: Option<CamConfig>,
-    session_start: Instant,
+    /// The Fusion camera config the camera mode calls for: `None` in
+    /// standard mode, and once the device did not finish a Fusion setup
+    /// (it is not retried).
+    fusion_cam: Option<CamConfig>,
+    /// The Fusion config is applied (or being applied).
+    fusion_on: bool,
+    /// When the camera last went into standard mode: the session start,
+    /// or the start of an alignment that took it out of Fusion.
+    standard_since: Instant,
+    /// Alignment as the host last asked for it ([`MevoAction`]).
+    align_wanted: bool,
+    /// Alignment as the session has applied it: the alignment config is
+    /// queued or sent, and the device is kept disarmed.
+    aligning: bool,
     last_event: Instant,
     /// The status: blockers, battery and telemetry.
     status: DeviceStatus,
@@ -561,7 +593,7 @@ impl<S: Read + Write> MevoSession<S> {
             );
             self.mode = new;
             self.pending_mode = None;
-        } else if self.client.is_armed() {
+        } else if self.client.is_armed() && !self.aligning && !self.align_wanted {
             out.log(
                 Level::Info,
                 format!("mode change: {} -> {new} wire={label}", self.mode),
@@ -632,7 +664,7 @@ impl<S: Read + Write> MevoSession<S> {
             );
             self.queue_configure(false, out);
         } else {
-            self.pending_fusion_cam = match self.config.camera_mode() {
+            self.fusion_cam = match self.config.camera_mode() {
                 CameraMode::Standard => None,
                 CameraMode::Fusion => Some(CamConfig::fusion_preset()),
                 CameraMode::RawFusion => Some(CamConfig::raw_fusion_preset()),
@@ -666,8 +698,12 @@ impl<S: Read + Write> MevoSession<S> {
         self.update_status(out, |s| set_ready(s, false));
     }
 
-    /// Apply a mode change that waited for the device to be idle.
+    /// Apply a mode change that waited for the device to be idle. While
+    /// aligning it keeps waiting, for the arm that ends the alignment.
     fn apply_pending_mode(&mut self, out: &mut Events<'_>) {
+        if self.aligning {
+            return;
+        }
         let Some(target) = self.pending_mode.take() else {
             return;
         };
@@ -690,24 +726,79 @@ impl<S: Read + Write> MevoSession<S> {
     }
 
     /// Apply the Fusion camera config once the camera has warmed up, between
-    /// shots.
+    /// shots and not while aligning.
     fn apply_fusion_cam(&mut self, now: Instant, out: &mut Events<'_>) {
-        if self.pending_fusion_cam.is_none()
-            || self.shot.is_some()
-            || now.saturating_duration_since(self.session_start) < camera::WARMUP
-        {
+        if self.fusion_on || self.aligning || self.shot.is_some() || !self.warmed_up(now) {
             return;
         }
-        if let Some(cam) = self.pending_fusion_cam.take() {
+        if let Some(cam) = self.fusion_cam.clone() {
             out.log(
                 Level::Info,
                 "camera warmup complete -- applying the Fusion config",
             );
             out.phase("configuring");
+            self.fusion_on = true;
             self.client.configure_cam(cam);
             self.client.arm();
             self.update_status(out, |s| set_ready(s, false));
         }
+    }
+
+    /// Whether the camera has run in standard mode for [`camera::WARMUP`]
+    /// at `now`, so it accepts a Fusion config.
+    fn warmed_up(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.standard_since) >= camera::WARMUP
+    }
+
+    /// Whether alignment applies to the device: a Mevo+.
+    fn aligns(&self) -> bool {
+        self.model == DeviceModel::Mevo && self.gen_ == Some(DeviceGen::MevoPlus)
+    }
+
+    /// Bring the device to the alignment the host last asked for. Starting
+    /// queues the alignment config (the client disarms an armed device
+    /// first) and no arm; a camera in Fusion goes into standard mode, so
+    /// its warmup starts again at `now`. Stopping queues the camera config
+    /// the camera mode calls for and an arm: the standard config, or the
+    /// Fusion config once the camera is warmed up at `now` (before then,
+    /// the standard config, and the Fusion config follows once it is).
+    /// While aligning, the client polls status on the disarmed device so
+    /// the session does not go stale.
+    fn apply_alignment(&mut self, now: Instant, out: &mut Events<'_>) {
+        if self.aligning && !self.client.is_armed() {
+            self.client.enable_keepalive();
+        }
+        if self.align_wanted == self.aligning {
+            return;
+        }
+        self.aligning = self.align_wanted;
+        if self.aligning {
+            if self.fusion_on {
+                self.fusion_on = false;
+                self.standard_since = now;
+            }
+            out.log(
+                Level::Info,
+                "alignment started -- camera streaming at 20 fps, device disarmed",
+            );
+            out.phase("aligning");
+            self.client.configure_cam(CamConfig::alignment_preset());
+        } else {
+            let fusion = self.fusion_cam.clone().filter(|_| self.warmed_up(now));
+            self.fusion_on = fusion.is_some();
+            out.log(
+                Level::Info,
+                format!(
+                    "alignment stopped -- applying the {} camera config",
+                    if self.fusion_on { "Fusion" } else { "standard" }
+                ),
+            );
+            out.phase("configuring");
+            self.client
+                .configure_cam(fusion.unwrap_or_else(CamConfig::warmup_preset));
+            self.client.arm();
+        }
+        self.update_status(out, |s| set_ready(s, false));
     }
 
     fn on_event(&mut self, event: BinaryEvent, out: &mut Events<'_>) {
@@ -719,6 +810,11 @@ impl<S: Read + Write> MevoSession<S> {
             BinaryEvent::Configured => {
                 let wire = self.config.wire_label(self.model, self.mode);
                 out.log(Level::Info, format!("device configured (mode={wire})"));
+            }
+            // An arm queued before an alignment started: the alignment
+            // config that follows disarms the device again.
+            BinaryEvent::Armed if self.aligning => {
+                out.log(Level::Info, "armed -- disarming again for alignment");
             }
             BinaryEvent::Armed => {
                 let wire = self.config.wire_label(self.model, self.mode);
@@ -735,8 +831,10 @@ impl<S: Read + Write> MevoSession<S> {
             BinaryEvent::ShotComplete(_) => {
                 self.finish_shot(out);
                 // The client re-arms after a shot and reports the completed
-                // shot rather than an `Armed` event.
-                self.update_status(out, |s| set_ready(s, true));
+                // shot rather than an `Armed` event. While aligning, the
+                // alignment config that follows disarms it again.
+                let ready = !self.aligning;
+                self.update_status(out, |s| set_ready(s, ready));
                 self.apply_pending_mode(out);
             }
             BinaryEvent::Keepalive(status) => {
@@ -798,6 +896,10 @@ impl<S: Read + Write> MevoSession<S> {
                 )
             },
         );
+        if fusion {
+            self.fusion_cam = None;
+            self.fusion_on = false;
+        }
         let kind = if fusion { "Fusion camera" } else { "camera" };
         out.log(
             Level::Warn,
@@ -1000,7 +1102,7 @@ impl<S: Read + Write> MevoSession<S> {
 
 impl<S: Read + Write> FrpSession for MevoSession<S> {
     type Error = Error;
-    type Action = NoAction;
+    type Action = MevoAction;
 
     /// Handle what the device sent and what is due at `now`: one poll of the
     /// client, whose event (if any) goes out as FRP events. Returns
@@ -1008,6 +1110,7 @@ impl<S: Read + Write> FrpSession for MevoSession<S> {
     /// none. The session ends with [`Error::Stale`] once nothing has arrived
     /// for 10 seconds before `now`.
     fn step(&mut self, now: Instant, out: &mut Events<'_>) -> Result<Activity, Error> {
+        self.apply_alignment(now, out);
         self.apply_fusion_cam(now, out);
         let polled = self.client.poll_at(now);
         if self.wire.emit(out, &mut self.results, true) {
@@ -1039,6 +1142,36 @@ impl<S: Read + Write> FrpSession for MevoSession<S> {
     /// has. The device has no handedness or club setting.
     fn hints(&mut self, hints: &TurnHints, out: &mut Events<'_>) -> Result<(), Error> {
         self.take_hints(*hints, out);
+        Ok(())
+    }
+
+    /// Start or stop alignment ([`MevoAction`]) on a Mevo+; the next
+    /// [`step`](Self::step) sends what it takes. Starting while aligning
+    /// and stopping while not aligning do nothing. On any other model it
+    /// logs that alignment doesn't apply.
+    fn action(&mut self, action: &MevoAction, out: &mut Events<'_>) -> Result<(), Error> {
+        if !self.aligns() {
+            let device = self.identity.model.as_deref().unwrap_or("device");
+            out.log(
+                Level::Info,
+                format!("{action:?}: alignment doesn't apply to the {device}"),
+            );
+            return Ok(());
+        }
+        let wanted = match action {
+            MevoAction::StartAlignment => true,
+            MevoAction::StopAlignment => false,
+        };
+        if wanted == self.align_wanted {
+            out.log(
+                Level::Debug,
+                format!(
+                    "{action:?}: already {}",
+                    if wanted { "aligning" } else { "not aligning" }
+                ),
+            );
+        }
+        self.align_wanted = wanted;
         Ok(())
     }
 

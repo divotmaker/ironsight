@@ -145,6 +145,14 @@ impl Run {
         self.collect();
     }
 
+    /// Hand `session` a device-specific operation.
+    fn action<S: Read + Write>(&mut self, session: &mut MevoSession<S>, action: MevoAction) {
+        self.host
+            .with(|_, out| session.action(&action, out))
+            .expect("action");
+        self.collect();
+    }
+
     fn close<S: Read + Write>(&mut self, session: MevoSession<S>) {
         self.host.with(|_, out| session.close(out));
         self.collect();
@@ -1878,7 +1886,7 @@ fn the_fusion_camera_config_follows_the_warmup_and_waits_for_an_open_shot() {
         })
     };
     // Still warming up: a shot triggers just before the warmup ends.
-    let almost = session.session_start + camera::WARMUP - Duration::from_millis(50);
+    let almost = session.standard_since + camera::WARMUP - Duration::from_millis(50);
     run.poll_for(&mut session, almost - run.host.now())
         .expect("poll");
     assert_eq!(fusion_sent(&device), None);
@@ -1891,7 +1899,7 @@ fn the_fusion_camera_config_follows_the_warmup_and_waits_for_an_open_shot() {
     });
     run.poll_for(&mut session, Duration::from_millis(100))
         .expect("poll");
-    assert!(run.host.now() >= session.session_start + camera::WARMUP);
+    assert!(run.host.now() >= session.standard_since + camera::WARMUP);
     assert_eq!(fusion_sent(&device), None);
 
     // Applied once the shot is done, then re-armed.
@@ -2193,4 +2201,220 @@ fn a_mevo_mode_change_sends_only_the_mode_and_re_arms() {
     );
     assert_eq!(after[2].1.last(), Some(&chipping));
     assert_eq!(after[4].1, [0x01, 0x01]);
+}
+
+/// The camera configs (0x82 payloads) sent to the Pi from frame `from` on.
+fn cam_configs(device: &FakeDevice, from: usize) -> Vec<Vec<u8>> {
+    device.sent()[from..]
+        .iter()
+        .filter(|f| f.dest == BusAddr::Pi && f.type_id == 0x82)
+        .map(|f| f.payload.clone())
+        .collect()
+}
+
+/// The arms and disarms (0xB0 payloads `01 01` and `01 00`) sent from
+/// frame `from` on.
+fn arm_states(device: &FakeDevice, from: usize) -> Vec<Vec<u8>> {
+    device.sent()[from..]
+        .iter()
+        .filter(|f| f.type_id == 0xB0)
+        .map(|f| f.payload.clone())
+        .collect()
+}
+
+/// Whether the driver logged a line at `level` containing `needle`.
+fn logged(events: &[DeviceEvent], level: Level, needle: &str) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e, DeviceEvent::Log(l, t) if *l == level && t.contains(needle)))
+}
+
+/// On a Mevo+ in standard camera mode, starting alignment disarms the
+/// device and sends the alignment config; the device stays disarmed, and
+/// the session alive on status polls, for as long as alignment lasts.
+/// Stopping sends the warmup config and arms. Stopping while not aligning
+/// and starting while aligning do nothing.
+#[test]
+fn alignment_on_a_standard_mevo_plus_streams_disarmed_then_restores_and_arms() {
+    let mut run = Run::new();
+    let mut mevo = driver(Config::default());
+    let device = FakeDevice::mevo_plus();
+    let mut session = run
+        .connect(&mut mevo, device.clone(), full())
+        .expect("connect");
+    run.armed(&mut session);
+
+    let mark = device.sent().len();
+    run.action(&mut session, MevoAction::StopAlignment);
+    run.poll_for(&mut session, Duration::from_secs(1))
+        .expect("poll");
+    assert!(logged(&run.events, Level::Debug, "already not aligning"));
+    assert_eq!(cam_configs(&device, mark), Vec::<Vec<u8>>::new());
+    assert_eq!(arm_states(&device, mark), Vec::<Vec<u8>>::new());
+
+    let mark = device.sent().len();
+    let events = run.events.len();
+    run.action(&mut session, MevoAction::StartAlignment);
+    run.poll_until(
+        &mut session,
+        |e| matches!(e, DeviceEvent::Log(Level::Info, l) if l.starts_with("device configured")),
+    );
+    assert_eq!(
+        cam_configs(&device, mark),
+        [CamConfig::alignment_preset().encode()]
+    );
+    assert_eq!(arm_states(&device, mark), [vec![0x01, 0x00]]);
+    assert!(phases(&run.events[events..]).contains(&"aligning"));
+    assert_eq!(status(&run.events).blockers, ["not_armed"]);
+
+    // Longer than the stale timeout: status polls keep the session alive,
+    // and nothing arms the device.
+    let polls = device.sent().len();
+    run.action(&mut session, MevoAction::StartAlignment);
+    run.poll_for(&mut session, STALE_TIMEOUT * 3)
+        .expect("aligning");
+    assert!(logged(&run.events, Level::Debug, "already aligning"));
+    assert!(
+        device.sent()[polls..]
+            .iter()
+            .any(|f| f.dest == BusAddr::Dsp && f.type_id == 0xAA)
+    );
+    assert_eq!(cam_configs(&device, mark).len(), 1);
+    assert_eq!(arm_states(&device, mark), [vec![0x01, 0x00]]);
+    assert_eq!(status(&run.events).blockers, ["not_armed"]);
+
+    let mark = device.sent().len();
+    run.action(&mut session, MevoAction::StopAlignment);
+    run.armed(&mut session);
+    assert_eq!(
+        cam_configs(&device, mark),
+        [CamConfig::warmup_preset().encode()]
+    );
+    assert_eq!(arm_states(&device, mark), [vec![0x01, 0x01]]);
+    let sent = &device.sent()[mark..];
+    let cam = sent.iter().position(|f| f.type_id == 0x82).expect("0x82");
+    let arm = sent.iter().position(|f| f.type_id == 0xB0).expect("arm");
+    assert!(cam < arm, "{cam} {arm}");
+    assert_eq!(warns(&run.events, "camera"), Vec::<&str>::new());
+}
+
+/// In a Fusion camera mode, alignment takes the camera out of Fusion. A
+/// stop before the camera has run in standard mode for the warmup sends the
+/// warmup config and arms, and the Fusion config follows once the warmup
+/// since the alignment started has passed; a stop after that sends the
+/// Fusion config at once.
+#[test]
+fn alignment_in_fusion_mode_keeps_the_standard_mode_warmup() {
+    for (mode, fusion) in [
+        (CameraMode::Fusion, CamConfig::fusion_preset()),
+        (CameraMode::RawFusion, CamConfig::raw_fusion_preset()),
+    ] {
+        let mut run = Run::new();
+        let mut mevo = driver(Config {
+            camera_mode: Some(mode),
+            ..Config::default()
+        });
+        let device = FakeDevice::mevo_plus();
+        let mut session = run
+            .connect(&mut mevo, device.clone(), full())
+            .expect("connect");
+        run.armed(&mut session);
+        let fusion = fusion.encode();
+        run.poll_for(&mut session, camera::WARMUP + Duration::from_secs(1))
+            .expect("warmup");
+        run.armed(&mut session);
+        assert_eq!(cam_configs(&device, 0).last(), Some(&fusion));
+
+        // A short alignment: the warmup config, the arm, then the Fusion
+        // config once the camera has warmed up again.
+        let mark = device.sent().len();
+        let started = run.host.now();
+        run.action(&mut session, MevoAction::StartAlignment);
+        run.poll_for(&mut session, Duration::from_secs(2))
+            .expect("aligning");
+        assert_eq!(
+            cam_configs(&device, mark),
+            [CamConfig::alignment_preset().encode()]
+        );
+        run.action(&mut session, MevoAction::StopAlignment);
+        run.armed(&mut session);
+        assert_eq!(
+            cam_configs(&device, mark),
+            [
+                CamConfig::alignment_preset().encode(),
+                CamConfig::warmup_preset().encode()
+            ]
+        );
+        assert_eq!(
+            arm_states(&device, mark),
+            [vec![0x01, 0x00], vec![0x01, 0x01]]
+        );
+        let almost = started + camera::WARMUP - Duration::from_millis(100);
+        run.poll_for(&mut session, almost - run.host.now())
+            .expect("poll");
+        assert_eq!(cam_configs(&device, mark).len(), 2);
+        run.poll_for(&mut session, Duration::from_secs(1))
+            .expect("poll");
+        run.armed(&mut session);
+        assert_eq!(cam_configs(&device, mark).last(), Some(&fusion));
+        assert_eq!(
+            arm_states(&device, mark),
+            [
+                vec![0x01, 0x00],
+                vec![0x01, 0x01],
+                vec![0x01, 0x00],
+                vec![0x01, 0x01]
+            ]
+        );
+
+        // A long alignment: the Fusion config at once on stop.
+        let mark = device.sent().len();
+        run.action(&mut session, MevoAction::StartAlignment);
+        run.poll_for(&mut session, camera::WARMUP + Duration::from_secs(1))
+            .expect("aligning");
+        run.action(&mut session, MevoAction::StopAlignment);
+        run.armed(&mut session);
+        assert_eq!(
+            cam_configs(&device, mark),
+            [CamConfig::alignment_preset().encode(), fusion.clone()]
+        );
+        assert_eq!(
+            arm_states(&device, mark),
+            [vec![0x01, 0x00], vec![0x01, 0x01]]
+        );
+        assert_eq!(warns(&run.events, "camera"), Vec::<&str>::new());
+    }
+}
+
+/// Alignment doesn't apply to a Mevo Gen2, an Xi or an X2: an action logs so
+/// and sends nothing.
+#[test]
+fn alignment_does_not_apply_to_other_models() {
+    for (device, name) in [
+        (FakeDevice::mevo_gen2(), "Mevo Gen2"),
+        (FakeDevice::xi(), "Xi"),
+        (FakeDevice::x2(), "X2"),
+    ] {
+        let mut run = Run::new();
+        let mut mevo = driver(Config::default());
+        let mut session = run
+            .connect(&mut mevo, device.clone(), full())
+            .expect("connect");
+        run.armed(&mut session);
+        let mark = device.sent().len();
+        run.action(&mut session, MevoAction::StartAlignment);
+        run.poll_for(&mut session, Duration::from_secs(1))
+            .expect("poll");
+        assert!(
+            logged(
+                &run.events,
+                Level::Info,
+                &format!("alignment doesn't apply to the {name}")
+            ),
+            "{name}"
+        );
+        assert_eq!(cam_configs(&device, mark), Vec::<Vec<u8>>::new(), "{name}");
+        assert_eq!(arm_states(&device, mark), Vec::<Vec<u8>>::new(), "{name}");
+        assert!(status(&run.events).blockers.is_empty(), "{name}");
+    }
 }
