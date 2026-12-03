@@ -162,6 +162,21 @@ impl CamConfig {
         }
     }
 
+    /// [`warmup_preset`](Self::warmup_preset) streaming at 20 fps: the
+    /// standard-mode configuration for aiming the device by its live video
+    /// (the MJPEG stream on port 8080).
+    ///
+    /// The other presets stream at 1 fps or not at all. Send this one while
+    /// the device is disarmed for alignment, and the configuration the
+    /// session's camera mode calls for once alignment is over.
+    #[must_use]
+    pub fn alignment_preset() -> Self {
+        Self {
+            streaming_framerate: 20,
+            ..Self::warmup_preset()
+        }
+    }
+
     /// Fusion mode preset (1640x1232), for older firmware.
     ///
     /// High-resolution JPEG Fusion mode where the APP controls the capture
@@ -510,6 +525,25 @@ mod tests {
             "3301040003000000000050140103e80fa000000000000000ffffffffffffffffffff00ffffffffffffffff0001c00000ffffffff"
         );
         assert_eq!(WARMUP, Duration::from_secs(15));
+    }
+
+    /// The alignment preset is the warmup preset streaming at 20 fps, and
+    /// its wire bytes differ from the warmup's only in the streaming byte.
+    #[test]
+    fn alignment_preset_values() {
+        let preset = CamConfig::alignment_preset();
+        assert!(!preset.is_fusion());
+        let mut expected = CamConfig::warmup_preset();
+        expected.streaming_framerate = 20;
+        assert_eq!(preset.encode(), expected.encode());
+        let hex: String = preset.encode().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "3301040003000000000050141403e80fa000000000000000ffffffffffffffffffff00ffffffffffffffff0001c00000ffffffff"
+        );
+        let decoded = CamConfig::decode(&preset.encode()).unwrap();
+        assert_eq!(decoded.streaming_framerate, 20);
+        assert_eq!(decoded.encode(), preset.encode());
     }
 
     #[test]
