@@ -37,6 +37,25 @@
 //!   the device's free text (0xE3) and DSP debug output (0xF0) never become
 //!   raw frames; they go to the host's audit log as hex trace lines.
 //!
+//! On a Mevo+, the host can aim the device by its camera's live video
+//! ([`MevoAction`], handled by [`FrpSession::action`]):
+//!
+//! - [`MevoAction::StartAlignment`] disarms the device (the `not_armed`
+//!   blocker) and sends [`CamConfig::alignment_preset`], which streams the
+//!   camera at 20 fps; read the stream with `ironsight::feed` (feature
+//!   `feed`). The device stays disarmed while aligning, and a mode change
+//!   waits for the arm that ends it. Status polls keep the session alive.
+//! - [`MevoAction::StopAlignment`] sends the camera config of the camera
+//!   mode and arms: [`CamConfig::warmup_preset`] in standard mode; in a
+//!   Fusion mode the Fusion config once the camera has run in standard mode
+//!   for [`camera::WARMUP`] (counted from the session start, or from the
+//!   alignment start when the camera was in Fusion), and before then the
+//!   warmup config, with the Fusion config following once the warmup is
+//!   over.
+//!
+//! Starting while aligning and stopping while not aligning do nothing. On a
+//! Mevo Gen2, an Xi or an X2 an action logs that alignment doesn't apply.
+//!
 //! The session ends with an error when the device closes the connection, an
 //! operation times out, or no message arrives for 10 seconds. The host
 //! reconnects with the driver's advised delay.

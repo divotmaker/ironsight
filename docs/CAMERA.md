@@ -384,10 +384,36 @@ Typical timing of a Fusion shot:
 
 Standard HTTP MJPEG stream from the Raspberry Pi camera module (RasPiCam V2).
 
-- Content-Type: `multipart/x-mixed-replace` with MIME boundary markers
+- Request: `GET /?action=stream HTTP/1.1` with a `Host` header
+- Response: `HTTP/1.0 200 OK`, `Connection: close`,
+  `Content-Type: multipart/x-mixed-replace;boundary=boundarydonotcross`
+- Each part: the boundary line, `Content-Type: image/jpeg`,
+  `Content-Length`, `X-Timestamp` (seconds, with a fraction), an empty line,
+  one JPEG image, then CRLF
 - Frame rate and resolution controlled by CONFIG messages on port 1258 and
-  binary 0x82 CAM_CONFIG on port 5100
+  binary 0x82 CAM_CONFIG on port 5100 (`streaming_framerate`)
 - No custom framing or encoding beyond standard MJPEG
+
+```
+HTTP/1.0 200 OK
+Content-Type: multipart/x-mixed-replace;boundary=boundarydonotcross
+
+--boundarydonotcross
+Content-Type: image/jpeg
+Content-Length: 72514
+X-Timestamp: 1700000000.123456
+
+<72514 bytes of JPEG>
+--boundarydonotcross
+...
+```
+
+`ironsight::feed::FeedClient` (feature `feed`) reads it without blocking:
+`FeedClient::connect(ip, timeout)` connects to port 8080, the first `poll()`
+sends the request, and each `poll()` returns the next whole JPEG image or
+`None`. It reads parts with or without a `Content-Length`, takes boundaries
+split across reads, and returns `FeedError::Disconnected` when the camera
+closes the stream. Decoding and drawing are left to the app.
 
 This stream is purely visual and not required for shot data. It provides a
 live camera feed for alignment and face impact visualization in apps that
@@ -483,6 +509,22 @@ emits `BinaryEvent::CameraSetupUnfinished` with the step it stopped at (config
 ack, readback, start ack or parameter ack). The session is intact and the next
 queued operation runs; a Fusion configuration that did not finish leaves the
 camera in standard mode.
+
+### Alignment stream
+
+The session presets stream at 1 fps (`warmup_preset`, `fusion_preset`) or
+not at all (`raw_fusion_preset`), too slow to aim the device by.
+`CamConfig::alignment_preset()` is `warmup_preset()` with
+`streaming_framerate` 20: standard mode, 1024x768, JPEG quality 80, 20 fps
+streaming. Send it while the device is disarmed, read the port 8080 stream,
+and when alignment is over send the configuration the session's camera mode
+calls for and arm. The alignment preset is a standard-mode configuration, so
+a Fusion configuration after it needs the camera to have run in standard
+mode for `camera::WARMUP` again (counted from when the alignment preset took
+the camera out of Fusion).
+
+The FRP driver does this with `MevoAction::StartAlignment` and
+`MevoAction::StopAlignment` (see the `driver` module docs).
 
 ### Minimal camera setup
 
