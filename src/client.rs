@@ -621,15 +621,6 @@ impl<S: Read + Write> BinaryClient<S> {
         self.queue.push_back(QueuedOp::Arm);
     }
 
-    /// Poll status at the keepalive interval while the device is disarmed
-    /// too, until the next disarm. Arming turns keepalives on and a disarm
-    /// turns them off; a session that keeps the device disarmed for a while
-    /// (alignment) calls this so the device keeps answering.
-    #[cfg(feature = "driver")]
-    pub(crate) fn enable_keepalive(&mut self) {
-        self.keepalive_enabled = true;
-    }
-
     // -- Read-only accessors ------------------------------------------------
 
     /// Latest cached status from keepalive responses.
@@ -992,7 +983,6 @@ impl<S: Read + Write> BinaryClient<S> {
         match active {
             ActiveOp::Disarm(_) => {
                 self.armed = false;
-                self.keepalive_enabled = false;
                 Ok(Some(BinaryEvent::Disarmed))
             }
             ActiveOp::Configure(_) => Ok(Some(BinaryEvent::Configured)),

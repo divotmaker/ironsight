@@ -24,7 +24,7 @@ non-blocking clients share the same `poll()` pattern:
   contract (`driver` feature): connect, configure, arm, reconnect and report
   shots as FRP messages. The `ironsight-frp` binary (`frp` feature) runs it as
   a launch monitor actor on an FRP bus over WebSocket.
-- **`feed::FeedClient`** — the Mevo+ camera's live video (MJPEG over HTTP,
+- **`feed::FeedClient`** — the device camera's live video (MJPEG over HTTP,
   port 8080, `feed` feature): hands out each frame as JPEG bytes, for an app
   that shows the picture while the device is aimed.
 
@@ -350,7 +350,8 @@ What it sends:
     `e8` (the early result's total spin, split by the full result's axis when
     the shot has club data, otherwise sent alone with no axis) or `auto`
     (`e8` in full swing). It applies without a new session.
-- **Alignment** (Mevo+ only, the driver's `MevoAction`): `StartAlignment`
+- **Alignment** (Mevo+ and Mevo Gen2, the Gen2 not yet confirmed on
+  hardware; the driver's `MevoAction`): `StartAlignment`
   disarms the device and streams the camera at 20 fps
   (`CamConfig::alignment_preset()`) for aiming by its live video
   (`feed::FeedClient`); the status keeps the `not_armed` blocker and the
@@ -359,7 +360,7 @@ What it sends:
   15 s standard-mode warmup: a stop before the camera has streamed in
   standard mode for 15 s arms in standard mode, and the Fusion configuration
   follows once it has. Starting while aligning and stopping while not
-  aligning do nothing; on a Gen2, Xi or X2 an action logs that it doesn't
+  aligning do nothing; on an Xi or X2 an action logs that it doesn't
   apply.
 - **Raw frames** (`shot.raw`) when the host's configuration turns them on
   (`frp.raw_frames = true` for `ironsight-frp`), once the handshake is

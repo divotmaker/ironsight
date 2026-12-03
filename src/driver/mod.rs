@@ -115,7 +115,7 @@ use crate::seq::ShotDatum;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// No message for this long ends the session.
 const STALE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Keepalive cadence once armed.
+/// Keepalive cadence.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
 /// Frame types besides [`carries_identity`]'s that go only to the audit log:
 /// the device's free text (0xE3) and DSP debug output (0xF0).
@@ -785,13 +785,12 @@ impl<S: Read + Write> MevoSession<S> {
     /// the camera mode calls for and an arm: the standard config, or the
     /// Fusion config once the camera is warmed up at `now` (before then,
     /// the standard config, and the Fusion config follows once it is).
-    /// While aligning, the client polls status on the disarmed device so
+    /// A start waits while a shot is open, so the disarm does not land
+    /// mid-shot and the shot's own re-arm does not follow it. While
+    /// aligning, the client keeps polling status on the disarmed device so
     /// the session does not go stale.
     fn apply_alignment(&mut self, now: Instant, out: &mut Events<'_>) {
-        if self.aligning && !self.client.is_armed() {
-            self.client.enable_keepalive();
-        }
-        if self.align_wanted == self.aligning {
+        if self.align_wanted == self.aligning || (self.align_wanted && self.shot.is_some()) {
             return;
         }
         self.aligning = self.align_wanted;

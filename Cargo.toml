@@ -24,7 +24,7 @@ config = ["dep:flightrelay", "flightrelay/config", "dep:serde"]
 driver = ["config", "flightrelay/driver"]
 # The `ironsight-frp` binary: the driver served over FRP.
 frp = ["driver", "flightrelay/server", "flightrelay/main"]
-# `ironsight::feed`: a reader for the Mevo+ camera's MJPEG stream (HTTP
+# `ironsight::feed`: a reader for the device camera's MJPEG stream (HTTP
 # port 8080). No dependencies.
 feed = []
 # Test support: `ironsight::testing` (a scripted in-memory device, result

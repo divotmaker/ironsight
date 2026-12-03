@@ -1,4 +1,4 @@
-//! A non-blocking reader for the Mevo+ camera's live video: an MJPEG stream
+//! A non-blocking reader for the device camera's live video: an MJPEG stream
 //! over HTTP on port 8080.
 //!
 //! Requires the `feed` feature. [`FeedClient`] sends the HTTP request, reads
@@ -29,7 +29,7 @@ use std::time::Duration;
 /// The camera's HTTP port.
 pub const DEFAULT_PORT: u16 = 8080;
 /// The path of the MJPEG stream.
-pub const STREAM_PATH: &str = "/?action=stream";
+const STREAM_PATH: &str = "/?action=stream";
 /// Longest response or part header block accepted.
 pub const MAX_HEADER_LEN: usize = 16 * 1024;
 /// Largest part accepted.

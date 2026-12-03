@@ -2422,6 +2422,60 @@ fn alignment_on_a_mevo_gen2_streams_disarmed_then_restores_and_arms() {
     assert_eq!(warns(&run.events, "camera"), Vec::<&str>::new());
 }
 
+/// A start that arrives while a shot is open waits for the shot to finish:
+/// the device is disarmed, and only then sent the alignment config, so it
+/// ends disarmed while aligning and nothing arms it again.
+#[test]
+fn alignment_started_during_a_shot_waits_for_the_shot_then_disarms() {
+    let mut run = Run::new();
+    let mut mevo = driver(Config::default());
+    let device = FakeDevice::mevo_plus();
+    let mut session = run
+        .connect(&mut mevo, device.clone(), full())
+        .expect("connect");
+    run.armed(&mut session);
+
+    let (trigger, rest) = split_trigger(&FakeShot::xi_full_swing());
+    device.push(trigger.src, trigger.type_id, trigger.payload);
+    run.poll_until(&mut session, |e| {
+        matches!(e, DeviceEvent::Frp(FrpBody::ShotTrigger(_)))
+    });
+    let mark = device.sent().len();
+    run.action(&mut session, MevoAction::StartAlignment);
+    for _ in 0..5 {
+        run.poll(&mut session).expect("poll");
+    }
+    // Held: nothing is sent while the shot is open.
+    assert_eq!(cam_configs(&device, mark), Vec::<Vec<u8>>::new());
+    assert_eq!(arm_states(&device, mark), Vec::<Vec<u8>>::new());
+
+    run.shot(&device, &mut session, &rest);
+    run.poll_until(
+        &mut session,
+        |e| matches!(e, DeviceEvent::Log(Level::Info, l) if l.starts_with("device configured")),
+    );
+    run.poll_for(&mut session, Duration::from_secs(5))
+        .expect("aligning");
+    assert_eq!(
+        cam_configs(&device, mark),
+        [CamConfig::alignment_preset().encode()]
+    );
+    let sent = &device.sent()[mark..];
+    let disarm = sent
+        .iter()
+        .rposition(|f| f.type_id == 0xB0 && f.payload == [0x01, 0x00])
+        .expect("disarm");
+    let cam = sent.iter().position(|f| f.type_id == 0x82).expect("0x82");
+    assert!(disarm < cam, "{disarm} {cam}");
+    assert!(
+        sent[disarm..]
+            .iter()
+            .all(|f| !(f.type_id == 0xB0 && f.payload == [0x01, 0x01])),
+        "armed again while aligning"
+    );
+    assert_eq!(status(&run.events).blockers, ["not_armed"]);
+}
+
 /// Alignment doesn't apply to an Xi or an X2: an action logs so and sends
 /// nothing.
 #[test]
