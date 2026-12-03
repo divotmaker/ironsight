@@ -44,6 +44,8 @@
 //!   driver for FlightScope devices (implies `config`).
 //! - `frp`: the `ironsight-frp` binary, the driver served over FRP (implies
 //!   `driver`).
+//! - `feed`: `ironsight::feed`, a reader for the Mevo+ camera's live video (an MJPEG
+//!   stream over HTTP, port 8080) that hands out each frame as JPEG bytes.
 //! - `testing`: `ironsight::testing`, a scripted in-memory device, recorded result
 //!   frames and payload encoders, for tests.
 
@@ -56,6 +58,8 @@ mod conn;
 #[cfg(feature = "driver")]
 pub mod driver;
 mod error;
+#[cfg(feature = "feed")]
+pub mod feed;
 mod frame;
 #[cfg(feature = "gvp")]
 pub mod gvp;

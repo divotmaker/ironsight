@@ -30,7 +30,7 @@ jobs:
       - name: Check each feature alone
         run: |
           cargo check --no-default-features
-          for f in serde gvp config driver frp testing; do
+          for f in serde gvp config driver frp feed testing; do
             cargo check --no-default-features --features "$f"
           done
 
