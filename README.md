@@ -109,7 +109,7 @@ API stabilizes it will move to `1.0`.
 | Mevo+ (Gen1) | `FS M2-XXXXXX`  | Fully supported |
 | Mevo Gen2    | `FS MG2-XXXXXX` | Fully supported |
 | Xi           | &mdash;         | **Supported**   |
-| X2           | &mdash;         | **Beta**        |
+| X2           | &mdash;         | **Alpha**       |
 
 The model family (`DeviceModel`) is detected during the handshake from the DSP
 device info (`0xE7`): the Xi names itself `FS Xi` there, the X2 `FS X2`. Mevo
@@ -163,7 +163,7 @@ mode 9 are tested; mode 8 sends the same frames with only the mode changed,
 and is untested. ironsight has no putting configuration for the Xi. See
 [SEQUENCE.md](docs/SEQUENCE.md#8-flightscope-xi).
 
-### FlightScope X2 (beta)
+### FlightScope X2 (alpha, untested)
 
 The X2 speaks the same protocol on the same address and port
 (`192.168.2.1:5100`). It is a radar-only unit like the Xi, with the Mevo+'s
@@ -184,8 +184,8 @@ AVR handshake, configuration and shot results:
   `BinaryClient::configure_avr` (the `MevoSettings` parameters, the mode and
   the radar calibration). A `0x94` refusing a frame ends that step:
   `BinaryClient` reports it as `BinaryEvent::StepRefused` and carries on.
-  Only limited-flight mode (9) is tested on the X2; the other modes send the
-  same frames with only the mode changed, and are untested. What the X2 does
+  Only limited-flight mode (9) has been worked out for the X2; the other modes
+  send the same frames with only the mode changed. What the X2 does
   with param `0x0F` (the track percentage on the Mevo+) is not known. It
   prints `INDOOR ONLY` when armed in mode 9.
 - Shot results (`E8`, `D4`, `ED`, `EF`, `D9`, `E9`) decode with the Mevo+
@@ -195,7 +195,7 @@ AVR handshake, configuration and shot results:
 - Its DSP status is a 28-byte layout (version `0x1B`), decoded as the raw
   `DspStatus` variant: no battery, temperature or power values.
 
-Beta: ball speed, club speed, launch angles, total spin, attack angle, club
+Alpha, untested on a real X2: ball speed, club speed, launch angles, total spin, attack angle, club
 path and swing plane match the values FS Golf displays. On the driver, the
 spin axis and the flight numbers (carry, apex, flight time) are the device's
 own and can differ from what FS Golf displays. ironsight has not yet tracked
