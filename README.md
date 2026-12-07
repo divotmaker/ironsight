@@ -457,7 +457,7 @@ tests of applications built on ironsight:
 
 ```toml
 [dev-dependencies]
-ironsight = { version = "0.9.0", features = ["testing"] }
+ironsight = { version = "0.10.0", features = ["testing"] }
 ```
 
 ## Dependencies
