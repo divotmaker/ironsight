@@ -355,7 +355,7 @@ Offset    Width   Scale  Field
 ───────── ─────── ────── ────────────────────────
 [0]       UINT8   —      Length prefix
 [1]       UINT8   —      NumClubPRCPoints
-[2-4]     INT24   raw    Flags
+[2-4]     INT24   raw    Flags (see below)
 [5-7]     INT24   /100   PreClubSpeed (m/s)
 [8-10]    INT24   /100   PostClubSpeed (m/s)
 [11-13]   INT24   /100   StrikeDirection (deg)
@@ -395,6 +395,15 @@ stored consecutively:
 | [140-148] | Pre_ZX[0,1,2] | Pre-impact Z/X ratio             |
 | [149-157] | Pst_ZX[0,1,2] | Post-impact Z/X ratio            |
 
+**Flags** [2-4], observed on Mevo+ firmware:
+
+| Bit      | Meaning                                                             |
+| -------- | ------------------------------------------------------------------- |
+| `0x2000` | The club angles (face angle, path, attack angle, loft) were measured |
+| `0x0004` | The club angles were not measured (seen on slow chips)              |
+
+`ClubResult::club_angles_measured()` reads bit `0x2000`.
+
 #### 0xEF &mdash; SPIN_RESULT (138 bytes)
 
 Spin measurement data. 1 per shot. Contains per-antenna signal data and spin
@@ -408,14 +417,14 @@ Offset     Width   Scale  Field
 [1-105]    —       —      Antenna arrays (see below)
 [106-107]  INT16   /1     PMSpinRaw (RPM)
 [108-109]  INT16   /1     PMSpinFinal (RPM) — total spin
-[110-111]  INT16   /1     PMSpinConfidence (0-100)
+[110-111]  INT16   /1     PMSpinConfidence (code, see below)
 [112-113]  INT16   /1     LiftSpin (RPM)
 [114-115]  INT16   /1     SpinValidateExpected (RPM)
 [116-117]  INT16   /1     SpinValidateLowLimit (RPM)
 [118-119]  INT16   /1     SpinValidateHighLimit (RPM)
 [120-121]  INT16   —      SpinValidateScaling
 [122]      UINT8   —      SpinMethod (algorithm selector)
-[123-125]  INT24   raw    SpinFlags
+[123-125]  INT24   raw    SpinFlags (see below)
 [126-127]  INT16   /1     LaunchSpin (RPM)
 [128-129]  INT16   /1     AMSpin (RPM)
 [130-131]  INT16   /1     PMSpin (RPM)
@@ -446,6 +455,14 @@ is negated relative to typical app display convention.
 Backspin  = PMSpinFinal * cos(SpinAxis / 10)
 Sidespin  = PMSpinFinal * sin(SpinAxis / 10)
 ```
+
+**Measured or estimated spin**, observed on Mevo+ firmware:
+
+- SpinFlags [123-125] bit `0x04` is set when the device used its spin estimate
+  instead of a measured spin. `SpinResult::spin_estimated()` reads it.
+- On an estimated shot SpinAxis is exactly 0.
+- PMSpinConfidence [110-111] is a code, not a percentage: 201 or 301 when the
+  measured spin is used, 0, 100 or 101 when it is not.
 
 #### 0xD9 &mdash; SPEED_PROFILE (172 bytes)
 

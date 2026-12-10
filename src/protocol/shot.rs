@@ -300,13 +300,21 @@ impl FlightResultV1 {
 // 0xED — CLUB_RESULT (167-172 bytes)
 // ---------------------------------------------------------------------------
 
+/// [`ClubResult::flags`] bit set when the club angles (face, path, attack
+/// angle, loft) were measured.
+const CLUB_FLAG_ANGLES_MEASURED: i32 = 0x2000;
+
 /// Club head measurements. Appears 2x per shot (duplicate). Type 0xED.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ClubResult {
     /// Number of club PRC tracking points
     pub num_club_prc_points: u8,
-    /// Flags (raw)
+    /// Flags (raw 24-bit). Observed on Mevo+ firmware:
+    ///
+    /// - `0x2000`: the club angles (face angle, path, attack angle, loft)
+    ///   were measured. See [`club_angles_measured`](Self::club_angles_measured).
+    /// - `0x0004`: the club angles were not measured (seen on slow chips).
     pub flags: i32,
     /// Pre-impact club speed (m/s)
     pub pre_club_speed: f64,
@@ -351,6 +359,13 @@ pub struct ClubResult {
 }
 
 impl ClubResult {
+    /// Whether the club angles (face angle, path, attack angle, loft) were
+    /// measured: bit `0x2000` of [`flags`](Self::flags).
+    #[must_use]
+    pub fn club_angles_measured(&self) -> bool {
+        self.flags & CLUB_FLAG_ANGLES_MEASURED != 0
+    }
+
     pub fn decode(payload: &[u8]) -> Result<Self> {
         if payload.len() < 167 {
             return Err(WireError::payload_too_short(
@@ -432,6 +447,10 @@ pub struct AntennaElement {
     pub snr: i16,
 }
 
+/// [`SpinResult::spin_flags`] bit set when the device used its spin
+/// estimate instead of a measured spin.
+const SPIN_FLAG_ESTIMATED: i32 = 0x04;
+
 /// Spin measurement data. 1 per shot. Type 0xEF.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -444,7 +463,9 @@ pub struct SpinResult {
     pub pm_spin_raw: i16,
     /// PM spin final — authoritative total spin (RPM)
     pub pm_spin_final: i16,
-    /// PM spin confidence (0-100)
+    /// PM spin confidence code. Observed on Mevo+ firmware: 201 or 301 when
+    /// the measured spin is used, 0, 100 or 101 when it is not (see
+    /// [`spin_estimated`](Self::spin_estimated)). Not a percentage.
     pub pm_spin_confidence: i16,
     /// Lift spin (RPM)
     pub lift_spin: i16,
@@ -458,7 +479,9 @@ pub struct SpinResult {
     pub spin_validate_scaling: i16,
     /// Spin algorithm selector
     pub spin_method: u8,
-    /// Spin flags (raw 24-bit)
+    /// Spin flags (raw 24-bit). Observed on Mevo+ firmware: bit `0x04` is
+    /// set when the device used its spin estimate instead of a measured
+    /// spin. See [`spin_estimated`](Self::spin_estimated).
     pub spin_flags: i32,
     /// Launch spin (RPM)
     pub launch_spin: i16,
@@ -466,7 +489,7 @@ pub struct SpinResult {
     pub am_spin: i16,
     /// PM spin (RPM)
     pub pm_spin: i16,
-    /// Spin axis angle (deg, /10)
+    /// Spin axis angle (deg, /10). Exactly 0 when the spin is estimated.
     pub spin_axis: f64,
     /// AOD spin (RPM)
     pub aod_spin: i16,
@@ -475,6 +498,14 @@ pub struct SpinResult {
 }
 
 impl SpinResult {
+    /// Whether the device used its spin estimate instead of a measured
+    /// spin: bit `0x04` of [`spin_flags`](Self::spin_flags). On an
+    /// estimated shot [`spin_axis`](Self::spin_axis) is exactly 0.
+    #[must_use]
+    pub fn spin_estimated(&self) -> bool {
+        self.spin_flags & SPIN_FLAG_ESTIMATED != 0
+    }
+
     pub fn decode(payload: &[u8]) -> Result<Self> {
         if payload.len() < 138 {
             return Err(WireError::payload_too_short(

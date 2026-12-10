@@ -173,6 +173,26 @@ mod tests {
         assert!(ClubResult::decode(XI_NO_READ_ED).is_ok());
     }
 
+    /// Bit 0x04 of the 0xEF spin flags (bytes 123-125) marks an estimate.
+    #[test]
+    fn spin_estimated_reads_bit_0x04() {
+        let mut raw = XI_SHOT_EF.to_vec();
+        raw[125] |= 0x04;
+        assert!(SpinResult::decode(&raw).unwrap().spin_estimated());
+        raw[125] &= !0x04;
+        assert!(!SpinResult::decode(&raw).unwrap().spin_estimated());
+    }
+
+    /// Bit 0x2000 of the 0xED flags (bytes 2-4) marks measured club angles.
+    #[test]
+    fn club_angles_measured_reads_bit_0x2000() {
+        let mut raw = XI_SHOT_ED.to_vec();
+        raw[3] |= 0x20;
+        assert!(ClubResult::decode(&raw).unwrap().club_angles_measured());
+        raw[3] &= !0x20;
+        assert!(!ClubResult::decode(&raw).unwrap().club_angles_measured());
+    }
+
     #[test]
     fn result_predicates() {
         let mut d4 = FlightResult::decode(XI_SHOT_D4).unwrap();
