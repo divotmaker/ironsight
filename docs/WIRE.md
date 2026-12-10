@@ -290,10 +290,11 @@ Offset   Width  Scale    Field
 [142-156] 5×INT24 /poly  PolyZ[0..4]
 ```
 
-**[†] = Not populated by DSP.** TotalDistance contains diagnostic values
-(negative in 4/10 shots). RollDistance is always zero. FinalPosition is always (0,0,0).
-Roll and total distance must be computed client-side from landing velocity,
-landing spin, and surface type.
+**[†] = Not populated by the device.** TotalDistance and RollDistance never
+carry a total or roll distance: RollDistance is always zero, and TotalDistance
+is empty or holds diagnostic values (negative in 4/10 shots). FinalPosition is
+always (0,0,0). Total and roll distance have to be computed by the consumer from
+landing velocity, landing spin, and surface type.
 
 Polynomial coefficients are each divided by PolyScaleFactor [109-111].
 The three arrays are stored contiguously: X[0..4], then Y[0..4], then Z[0..4].
@@ -404,6 +405,18 @@ stored consecutively:
 
 `ClubResult::club_angles_measured()` reads bit `0x2000`.
 
+In club-only detection (mode 12, see [Section 7](#7-detection-modes)) the club
+result follows the `"CLUB TRIGGER"` text with club speed, path, attack angle and
+both swing planes, so it can open a shot the way `"BALL TRIGGER"` does.
+
+**Low point** is not sent by the device. It can be estimated from AttackAngle
+(AOA) and SwingPlaneVertical (V):
+
+```
+low point = -R * sin(AOA / sin(V))
+R         ~ 0.5 * club length + 23.4 in
+```
+
 #### 0xEF &mdash; SPIN_RESULT (138 bytes)
 
 Spin measurement data. 1 per shot. Contains per-antenna signal data and spin
@@ -463,6 +476,7 @@ Sidespin  = PMSpinFinal * sin(SpinAxis / 10)
 - On an estimated shot SpinAxis is exactly 0.
 - PMSpinConfidence [110-111] is a code, not a percentage: 201 or 301 when the
   measured spin is used, 0, 100 or 101 when it is not.
+- On chips, LaunchSpin [126-127] runs about 101 rpm per mph of ball speed.
 
 #### 0xD9 &mdash; SPEED_PROFILE (172 bytes)
 
@@ -644,9 +658,19 @@ Raw club head radar tracking points. Paginated bulk fetch:
 ASCII text messages indicating shot processing state:
 
 - `"BALL TRIGGER: N ms back, at Epoch ..."` &mdash; shot detected
+- `"CLUB TRIGGER: N ms back, ..."` &mdash; club swing detected in club-only
+  detection (mode 12, see [Section 7](#7-detection-modes)); an empty 0x36 frame
+  comes just before it
 - `"Clubimpact at Epoch ..."` &mdash; club impact timing
 - `"\nPROCESSED\0"` &mdash; processing complete
 - `"\x05IDLE\0"` &mdash; system idle, ready for next shot
+
+**Trigger timing.** In `"BALL TRIGGER: N ms back"` and `"CLUB TRIGGER: N ms
+back"`, N is how long before the text the device saw the swing. The time the
+text arrives minus N is the most reliable shot timestamp. The device's own clock
+is not: observed on Mevo+ firmware (AVR 0.39), after the whole-second time sync
+(0x9B) it was 0.03-1.0 s off the host's clock. The offset is set fresh on each
+connection and wandered about 150 ms within one.
 
 ### 6.2 Status and Keepalive
 
@@ -669,6 +693,9 @@ for DSP/AVR, `[01 03]` for PI. Response format depends on source.
 | [10-14] | FLOAT40 | Temperature (&deg;C)                          |
 | [15-19] | FLOAT40 | Tilt (deg)                                    |
 | [20-24] | FLOAT40 | Roll (deg, sign negated)                      |
+
+Roll may be sign-flipped relative to the level reading shown to users. Not
+confirmed.
 
 **DSP response** (129 bytes, SRC=0x40):
 
@@ -735,7 +762,7 @@ Key writable parameters (APP &rarr; AVR):
 | 0x000F   | FLOAT40 | Written with the outdoor minimum track percentage (0.6-1.0); exact use not yet confirmed |
 | 0x0026   | FLOAT40 | Driver tee height (meters)                 |
 | 0x0007   | INT24   | Processing flags (bitfield)                |
-| 0x0008   | INT24   | Trigger options                            |
+| 0x0008   | INT24   | Trigger options; turns the club trigger on (club-only detection, mode 12) |
 | 0x0016   | INT24   | Club type (Xi shot type)                   |
 | 0x0025   | INT24   | Operation flags                            |
 
@@ -890,6 +917,10 @@ Bidirectional time synchronization. APP sends local epoch time; AVR echoes it.
 For client implementation: send current epoch at bytes [2-5]; bytes [6-8] can be
 arbitrary. Receive and discard the AVR response.
 
+The sync carries whole seconds only. For how far the device clock can still be
+off, and the shot timestamp to use instead, see the trigger timing note under
+0xE5 SHOT_TEXT.
+
 ### 6.6 Camera
 
 All camera messages flow between APP (0x10) and PI (0x12).
@@ -918,12 +949,12 @@ Offset  Size  Type      Field
 ──────  ────  ────────  ──────────────────────────────────────
 [0]     1     UINT8     Size (0x33 = 51, S51 marker)
 [1]     1     bool      dynamic_config
-[2-3]   2     INT16     resolution_width (1024 or 1640)
-[4-5]   2     INT16     resolution_height (768 or 1232)
+[2-3]   2     INT16     resolution_width (1024, 1640 or 640)
+[4-5]   2     INT16     resolution_height (768, 1232 or 480)
 [6-7]   2     INT16     rotation
 [8-9]   2     INT16     ev (exposure value)
 [10]    1     UINT8     quality (20 or 80)
-[11]    1     UINT8     framerate (10 or 20)
+[11]    1     UINT8     framerate (10, 20 or 180)
 [12]    1     UINT8     streaming_framerate (1 or 20)
 [13-14] 2     INT16     ringbuffer_pretime_ms (1000 or 2000)
 [15-16] 2     INT16     ringbuffer_posttime_ms (1500 or 4000)
@@ -1021,11 +1052,12 @@ The commsIndex value is sent via 0xA5 `[02 00 XX]` to set the detection mode.
 | 1          | Indoor                   | Indoor              | Untested                                 |
 | **2**      | **Long indoor**          | **Long Indoor**     | Transient only, never armed alone        |
 | **3**      | **Short indoor**         | **Putting**         | MaxVel=30, Fs=9868.4, GainInit=1         |
-| 4          | Club swing only          | Club Swing Only     | No ball tracking. Untested               |
+| 4          | Club swing only          | Club Swing Only     | Arms like putting, club trigger off      |
 | **5**      | **Simulator chipping**   | **Chipping**        | MaxVel=120, Fs=37500.0                   |
 | 6          | Simulator putting        | Sim Putting         | Untested                                 |
 | **8**      | &mdash;                  | **Outdoor**         | Full flight; needs unobstructed flight   |
 | **9**      | **Outdoor, limited**     | **Limited flight**  | MaxVel=120, Fs=37500.0, club trigger off |
+| 12         | Club only                | &mdash;             | Club trigger on; not offered by ironsight |
 | 13         | Raw sampling             | Environmental       | Untested                                 |
 | 14         | Putting                  | Putting (dedicated) | Untested                                 |
 | 15         | Short-game chip, indoor  | Chipping Indoor     | Untested                                 |
@@ -1045,6 +1077,15 @@ to fly unobstructed (about 40 yd). In mode 8 a shot into a screen still
 produces the early result (0xE8), but the full result (0xD4) carries a launch
 speed and elevation of 0, and the AVR sends a text such as
 `Distance Model Error: 38 (ERROR_MODEL_TOO_LITTLE_TIME)`.
+
+**Club-only detection is mode 12.** Mode 4 arms like putting with the club
+trigger off, so a swing with no ball is missed. Mode 12 arms with the club
+trigger on; AVR param 0x0008 (trigger options) is what turns the club trigger
+on. In mode 12 a swing produces an empty 0x36 frame, then the shot text
+`"CLUB TRIGGER: N ms back, ..."` (0xE5), then the club result (0xED) with club
+speed, path, attack angle and both swing planes. The club result can open a
+shot the way `"BALL TRIGGER"` does. ironsight does not offer mode 12.
+Observed on Mevo+ firmware (AVR 0.39).
 
 On the Mevo+, a switch to mode 8 may also need params 0x0028, 0x0007, 0x0025
 and 0x0001 set for outdoor use; ironsight's mode change sends the 0xA5 mode set

@@ -100,6 +100,7 @@ APP→GVP CONFIG values (`GvpConfig::standard()`, `GvpConfig::fusion()`):
 | ---- | --------- | ---------- | ---------------- |
 | Standard | 0 | 0 | 1024×768 |
 | Fusion | 640 | 480 | 1640×1232 |
+| Raw Fusion | &mdash; | &mdash; | 640×480 at 180 fps |
 
 GVP→APP CONFIG response (to CONFIG_REQUEST):
 
@@ -107,6 +108,7 @@ GVP→APP CONFIG response (to CONFIG_REQUEST):
 | ---- | ----- | ------ | ----- |
 | Standard | 1024 | 768 | Default |
 | Fusion | 1640 | 1232 | Expected; not yet seen in a response |
+| Raw Fusion | 640 | 480 | 180 fps; the device reports Fusion on |
 
 ### 1.5 STATUS
 

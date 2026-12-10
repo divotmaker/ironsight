@@ -192,6 +192,12 @@ Final camera and PI configuration after AVR config completes.
 | AVR&rarr;APP | 0xE3 | "ClubTrigger Disabled" | Club trigger state |
 | AVR&rarr;APP | 0xE3 | "Arm Epoch ... delay = N us" | Arm timing |
 
+**Refused arm.** The AVR can refuse the arm with a 0x94 `[02 30 30]`, for up
+to about 30 s after a full configuration and occasionally after a mode change.
+An immediate retry is sometimes refused again. ironsight sends nothing for
+500 ms after a refusal, then starts the arm again from the DSP status poll. The
+operation deadline bounds the retries; the wait does not extend it.
+
 Wait for **both** PiStatus and 0xE3 text containing "ARMED" as confirmation the
 device is ready. These arrive in **either order** depending on firmware version:
 older firmware sends PiStatus first, BM17.04 (Jan 2026) sends the ARMED text
@@ -267,6 +273,16 @@ carry distance, club speed, attack angle, face angle, spin rate, and spin axis.
 but late-arriving messages (EC, EE, EF, D9, 0x84) may still be
 in flight when "PROCESSED" arrives. A robust client must drain all messages and
 not assume Phase 1 delivery is complete before "PROCESSED".
+
+**Club-only detection (mode 12).** A swing produces an empty 0x36 frame, then
+E5 `"CLUB TRIGGER: N ms back, ..."`, then the club result (ED) with club speed,
+path, attack angle and both swing planes, which can open a shot the way
+`"BALL TRIGGER"` does. See [WIRE.md &sect;7](WIRE.md#7-detection-modes).
+
+**Shot timestamp.** N in `"BALL TRIGGER: N ms back"` (and `"CLUB TRIGGER"`) is
+how long before the text the device saw the swing; the text's arrival time minus
+N is the most reliable shot timestamp. See the trigger timing note under 0xE5 in
+[WIRE.md](WIRE.md#0xe5--shot_text-variable-6-72-bytes).
 
 **D9 stub form.** The device occasionally sends a D9 with only 2 bytes of payload
 (no speed data). This is valid — decode as an empty SpeedProfile.

@@ -67,11 +67,13 @@ pub struct FlightResult {
     /// Landing velocity [forward, vertical, lateral] (m/s, lateral positive
     /// = left)
     pub landing_velocity: [f64; 3],
-    /// Total distance (m) — not populated by DSP; contains diagnostic values.
+    /// Total distance (m) — not populated by the device: empty or a
+    /// diagnostic value. The consumer computes the total.
     pub total_distance: f64,
-    /// Roll distance (m) — not populated by DSP; always zero on wire.
+    /// Roll distance (m) — not populated by the device; always zero on
+    /// wire. The consumer computes the roll.
     pub roll_distance: f64,
-    /// Final position [forward, vertical, lateral] (m) — not populated by DSP; always (0,0,0).
+    /// Final position [forward, vertical, lateral] (m) — not populated by the device; always (0,0,0).
     pub final_position: [f64; 3],
     /// Club head speed (m/s)
     pub clubhead_speed: f64,

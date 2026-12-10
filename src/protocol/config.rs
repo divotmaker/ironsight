@@ -10,6 +10,9 @@ use crate::error::{Result, WireError};
 pub const MODE_INDOOR: u8 = 1;
 pub const MODE_LONG_INDOOR: u8 = 2;
 pub const MODE_PUTTING: u8 = 3;
+/// Club swing detection. Arms like putting with the club trigger off, so a
+/// swing with no ball is missed. Club-only detection, with the club trigger
+/// on, is mode 12, which ironsight does not offer.
 pub const MODE_CLUB_SWING: u8 = 4;
 pub const MODE_CHIPPING: u8 = 5;
 pub const MODE_SIM_PUTTING: u8 = 6;
