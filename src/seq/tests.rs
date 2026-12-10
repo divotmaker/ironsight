@@ -340,6 +340,49 @@ fn mevo_arm_polls_pi() {
     assert!(seq.is_complete());
 }
 
+/// A refused arm (0x94) sends nothing until [`ARM_RETRY_DELAY`] has
+/// passed, ignores frames meanwhile, then starts again with the DSP poll.
+#[test]
+fn arm_refusal_waits_before_retrying() {
+    let (mut seq, _) = ArmSequencer::new(DeviceModel::Mevo);
+    seq.feed(&dsp_status(), t0());
+    seq.feed(&env(BusAddr::Avr, 0xAA, vec![0u8; 25]), t0());
+    let nack = env(BusAddr::Avr, 0x94, vec![0x02, 0x30, 0x30]);
+    assert!(seq.feed(&nack, t0()).is_empty());
+    assert!(seq.check_timers(t0() + 499 * MS).is_empty());
+    assert!(seq.feed(&dsp_status(), t0() + 499 * MS).is_empty());
+    assert_eq!(
+        sent(&seq.check_timers(t0() + 500 * MS)),
+        [(BusAddr::Dsp, 0xAA)]
+    );
+    assert!(seq.check_timers(t0() + 1000 * MS).is_empty());
+}
+
+/// The arm completes after more than one refusal, each retried after
+/// the delay.
+#[test]
+fn arm_completes_after_refusals() {
+    let (mut seq, _) = ArmSequencer::new(DeviceModel::Mevo);
+    let avr_status = env(BusAddr::Avr, 0xAA, vec![0u8; 25]);
+    let nack = env(BusAddr::Avr, 0x94, vec![0x02, 0x30, 0x30]);
+    let mut t = t0();
+    for _ in 0..2 {
+        assert_eq!(sent(&seq.feed(&dsp_status(), t)), [(BusAddr::Avr, 0xAA)]);
+        assert_eq!(sent(&seq.feed(&avr_status, t)), [(BusAddr::Avr, 0xB0)]);
+        assert!(seq.feed(&nack, t).is_empty());
+        t += ARM_RETRY_DELAY;
+        assert_eq!(sent(&seq.check_timers(t)), [(BusAddr::Dsp, 0xAA)]);
+    }
+    assert_eq!(seq.retries, 2);
+    seq.feed(&dsp_status(), t);
+    seq.feed(&avr_status, t);
+    let ack = env(BusAddr::Avr, 0x95, vec![0x02, 0x30, 0x30]);
+    assert_eq!(sent(&seq.feed(&ack, t)), [(BusAddr::Pi, 0xAA)]);
+    seq.feed(&env(BusAddr::Avr, 0xE3, b"\n\rARMED\0".to_vec()), t);
+    seq.feed(&env(BusAddr::Pi, 0xAA, vec![0u8; 17]), t);
+    assert!(seq.is_complete());
+}
+
 fn hex(s: &str) -> Vec<u8> {
     let s: String = s.split_whitespace().collect();
     (0..s.len())

@@ -598,6 +598,43 @@ fn xi_dsp_power_mode_nack_continues_to_the_arm() {
     assert!(!st.sent(BusAddr::Avr, 0xB0).is_empty());
 }
 
+/// A refused arm is retried [`seq::ARM_RETRY_DELAY`] later, from the
+/// client's timer check, until the device accepts it.
+#[test]
+fn refused_arm_is_retried_after_the_delay() {
+    let arm = (BusAddr::Avr, 0xB0, vec![0x01, 0x01]);
+    let state = Rc::new(RefCell::new(XiState {
+        refuse: vec![arm.clone(), arm],
+        ..XiState::default()
+    }));
+    let mut client = BinaryClient::new(BinaryConnection::new(XiStream(state.clone())));
+    let mut events = Vec::new();
+    client.handshake();
+    client.configure_xi(XiSettings::default());
+    poll_until(&mut client, &mut events, |e| {
+        matches!(e, BinaryEvent::Configured)
+    });
+    let dsp_polls = state.borrow().sent(BusAddr::Dsp, 0xAA).len();
+    client.arm();
+    let start = now(&client);
+    poll_until(&mut client, &mut events, |e| {
+        matches!(e, BinaryEvent::Armed)
+    });
+    let elapsed = now(&client) - start;
+    assert!(elapsed >= 2 * seq::ARM_RETRY_DELAY, "{elapsed:?}");
+    assert!(elapsed < 3 * seq::ARM_RETRY_DELAY, "{elapsed:?}");
+    assert!(client.is_armed());
+    let st = state.borrow();
+    assert!(st.refuse.is_empty());
+    let arms = st
+        .sent(BusAddr::Avr, 0xB0)
+        .iter()
+        .filter(|f| f.payload == [0x01, 0x01])
+        .count();
+    assert_eq!(arms, 3);
+    assert_eq!(st.sent(BusAddr::Dsp, 0xAA).len() - dsp_polls, 3);
+}
+
 /// A DSP that never answers the power-mode write does not stop the
 /// handshake: after [`seq::DSP_QUERY_TIMEOUT`] it carries on to the AVR
 /// sync and the arm, with `power_mode_unanswered` set and no

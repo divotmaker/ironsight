@@ -45,6 +45,11 @@ pub(crate) const DSP_QUERY_TIMEOUT: Duration = TIMEOUT;
 /// in Standby.
 pub(crate) const STATUS_REPOLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long the arm sequencer waits after the AVR refuses the arm (0x94)
+/// before it starts the arm again. On a Mevo+ an immediate retry can be
+/// refused again; one sent after this delay is accepted.
+pub(crate) const ARM_RETRY_DELAY: Duration = Duration::from_millis(500);
+
 // ===========================================================================
 // Action, Sequence trait, infrastructure
 // ===========================================================================
@@ -1016,7 +1021,8 @@ impl AvrSettings {
     /// After a full parameter set (see [`MevoSettings`]) the Mevo+ can
     /// refuse the arm (0x94) for up to about 30 seconds before it accepts
     /// it. After the mode alone it re-arms much sooner, though a few
-    /// refusals can still occur; the arm retries them.
+    /// refusals can still occur; the arm retries each one after waiting
+    /// 500 ms.
     #[must_use]
     pub fn mode_only(mode: u8) -> Self {
         Self {
@@ -1922,6 +1928,11 @@ enum ArmStep {
     WaitDspStatus,
     WaitAvrStatus,
     WaitArmAck,
+    /// The AVR refused the arm: start again at `at`. Every frame is
+    /// ignored until then.
+    WaitRetry {
+        at: Instant,
+    },
     /// After ConfigAck, wait for both PiStatus and "ARMED" text.
     /// On older firmware PiStatus arrives first; on BM17.04 (Jan 2026)
     /// the "ARMED DetectionMode=N" text arrives before PiStatus.
@@ -1945,11 +1956,14 @@ enum ArmStep {
 /// version: older firmware sends PiStatus first, BM17.04 (Jan 2026)
 /// sends the "ARMED DetectionMode=N" text before PiStatus.
 ///
-/// On ConfigNack (0x94), the sequencer restarts from step 1. The device
-/// may reject ARM for up to ~30 seconds after a full configuration
-/// (params + RadarCal). Mode-only configuration (no params, no RadarCal)
-/// can still produce ConfigNack retries, but typically fewer.
-/// The overall operation timeout (set by the caller) limits retries.
+/// On ConfigNack (0x94), the sequencer sends nothing, waits
+/// [`ARM_RETRY_DELAY`] (500 ms), then restarts from step 1; the restart
+/// is sent from [`check_timers()`](Self::check_timers). Frames that arrive
+/// during the wait are ignored. The device may reject ARM for up to ~30
+/// seconds after a full configuration (params + RadarCal). Mode-only
+/// configuration (no params, no RadarCal) can still produce ConfigNack
+/// retries, but typically fewer. The overall operation timeout (set by the
+/// caller) limits retries; the wait does not extend it.
 ///
 /// On a model without a camera Pi (Xi, X2) step 4 skips the PI poll and
 /// waits for the "ARMED" text alone.
@@ -1975,10 +1989,26 @@ impl ArmSequencer {
         )];
         (seq, actions)
     }
+
+    /// Check the timed step: once [`ARM_RETRY_DELAY`] has passed since a
+    /// refused arm, start the arm again with the DSP status poll. Call this
+    /// periodically in the event loop.
+    pub fn check_timers(&mut self, now: Instant) -> Vec<Action> {
+        if let ArmStep::WaitRetry { at } = self.step
+            && now >= at
+        {
+            self.step = ArmStep::WaitDspStatus;
+            return vec![Action::Send(
+                Command::StatusPoll(StatusPoll { pi_mode: false }),
+                BusAddr::Dsp,
+            )];
+        }
+        vec![]
+    }
 }
 
 impl Sequence for ArmSequencer {
-    fn feed(&mut self, env: &Envelope, _now: Instant) -> Vec<Action> {
+    fn feed(&mut self, env: &Envelope, now: Instant) -> Vec<Action> {
         match self.step {
             ArmStep::WaitDspStatus => {
                 // Accept DspStatus from DSP (skip noise from other buses)
@@ -2037,15 +2067,14 @@ impl Sequence for ArmSequencer {
                     return vec![];
                 }
                 if let Message::ConfigNack(_) = env.message {
-                    // Device rejected ARM — retry from the top.
-                    // Retries may continue for up to ~30s after full
-                    // configuration. Use retries() to monitor progress.
+                    // Device rejected ARM: retry from the top after
+                    // ARM_RETRY_DELAY, sent from check_timers(). Retries
+                    // may continue for up to ~30s after full configuration.
                     self.retries += 1;
-                    self.step = ArmStep::WaitDspStatus;
-                    return vec![Action::Send(
-                        Command::StatusPoll(StatusPoll { pi_mode: false }),
-                        BusAddr::Dsp,
-                    )];
+                    self.step = ArmStep::WaitRetry {
+                        at: now + ARM_RETRY_DELAY,
+                    };
+                    return vec![];
                 }
                 if let Message::ConfigAck(_) = env.message {
                     if !self.wait_pi {
@@ -2087,7 +2116,7 @@ impl Sequence for ArmSequencer {
                 }
                 vec![]
             }
-            ArmStep::Done => vec![],
+            ArmStep::WaitRetry { .. } | ArmStep::Done => vec![],
         }
     }
 

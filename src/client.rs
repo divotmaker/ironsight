@@ -427,7 +427,14 @@ impl<S: Read + Write> BinaryClient<S> {
             }
         }
 
-        // 3c. Trigger watchdog — if TRIGGER fired but PROCESSED never
+        // 3c. Arm retry: a refused arm starts again after a delay.
+        if let Some(ActiveOp::Arm(ref mut seq)) = self.active {
+            for a in seq.check_timers(now) {
+                seq::send_action(&mut self.conn, a)?;
+            }
+        }
+
+        // 3d. Trigger watchdog — if TRIGGER fired but PROCESSED never
         //     arrived, the session is bad. Return Timeout to force
         //     reconnect rather than leaving keepalives suppressed.
         if self.shot_in_progress
