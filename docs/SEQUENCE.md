@@ -269,6 +269,15 @@ AVR→APP  0xE5   "PROCESSED"                                 ← end of Phase 1
 The three messages marked ★ contain the core shot data: ball speed, launch angles,
 carry distance, club speed, attack angle, face angle, spin rate, and spin axis.
 
+**EF follows D4 closely.** Observed on Mevo+ and Mevo Gen2 firmware, the D4,
+ED, D9 and EF of a shot arrive back to back, EF within a few milliseconds of D4.
+EF's spin flags say whether the spin is measured or estimated, and ED's flags
+whether the club angles are measured (see the 0xEF and 0xED field tables in
+[WIRE.md](WIRE.md)). The `ironsight` FRP driver waits for EF before it sends a
+shot's launch, flight and club data (or sends them when the shot ends without
+one), sends an estimated spin in the flight result's `assumed` instead of the
+launch, and leaves unmeasured club angles out of the club data.
+
 **Message ordering is not strict.** The sequence above is the *typical* order,
 but late-arriving messages (EC, EE, EF, D9, 0x84) may still be
 in flight when "PROCESSED" arrives. A robust client must drain all messages and

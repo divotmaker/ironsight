@@ -8,9 +8,11 @@
 //! A full result (0xD4) becomes a [`Launch`] (the measured launch) and a
 //! [`FlightResult`] with [`Basis::Modeled`]: the device's flight values come
 //! from its own flight model. An early result (0xE8) is converted the same
-//! way, for a shot whose full result never came.
+//! way, for a shot whose full result never came. These functions convert
+//! every value; the driver leaves out the ones a Mevo+ or a Mevo Gen2 marks
+//! as estimated or not measured (see the [driver docs](super)).
 
-use flightrelay::{Basis, ClubData, FlightResult, Launch};
+use flightrelay::{AssumedLaunch, Basis, ClubData, FlightResult, Launch};
 use flightrelay::{Distance, Velocity};
 
 use crate::protocol::shot::{ClubResult, FlightResult as FullResult, FlightResultV1};
@@ -34,6 +36,18 @@ pub fn launch(f: &FullResult) -> Launch {
     };
     launch.complete_spin();
     launch
+}
+
+/// The spin of a full result whose spin the device estimated, for the
+/// `assumed` of its flight result: backspin and sidespin, with the signs of
+/// [`launch`].
+#[must_use]
+pub(crate) fn assumed_spin(f: &FullResult) -> AssumedLaunch {
+    AssumedLaunch {
+        backspin_rpm: Some(f.backspin_rpm),
+        sidespin_rpm: Some(-f.sidespin_rpm),
+        ..AssumedLaunch::default()
+    }
 }
 
 /// The flight of a full result, [`Basis::Modeled`]: carry, apex and flight

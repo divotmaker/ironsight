@@ -23,7 +23,23 @@
 //!   shot has a ball result, and `shot.finished` when the device is done.
 //!   A launch-only full result (see [`convert::launch_only`]) sends a launch
 //!   without spin and no flight result. Without a full result, the early
-//!   result makes the shot when [`Config::use_estimated`] is on;
+//!   result makes the shot when [`Config::use_estimated`] is on. The launch
+//!   and club data carry only what the device measured; on a Mevo+ or a Mevo
+//!   Gen2:
+//!   - the launch, flight and club data of a full result wait for the shot's
+//!     spin result (0xEF), which follows the full result within a few
+//!     milliseconds, and go out when it arrives, in the same order. A shot
+//!     that finishes (or is ended by a new trigger) without one sends them
+//!     then, with the full result's spin in the launch;
+//!   - when the spin result marks the spin as estimated
+//!     ([`SpinResult::spin_estimated`](crate::protocol::shot::SpinResult::spin_estimated)),
+//!     the launch carries no backspin, sidespin, total spin or spin axis,
+//!     and the flight result carries the full result's backspin and
+//!     sidespin in `assumed`. A measured spin goes out in the launch;
+//!   - when the club result's angles were not measured
+//!     ([`ClubResult::club_angles_measured`](crate::protocol::shot::ClubResult::club_angles_measured)),
+//!     the club data leaves out face angle, path, attack angle and dynamic
+//!     loft; club speed and the rest go out as measured;
 //! - a `bus.alert` for a shot the device did not read, for a message it could
 //!   not decode (the session carries on; the alert names the error, never
 //!   the message's bytes), and for a camera setup it refused or did not
@@ -513,8 +529,15 @@ struct Shot {
     key: ShotKey,
     /// The mode at the trigger.
     mode: Mode,
-    /// A full result was accepted and its launch sent.
+    /// A full result was accepted: its launch sent, or held in
+    /// [`held`](Self::held).
     had_d4: bool,
+    /// A Mevo+ or Mevo Gen2 full result waiting for the shot's spin result
+    /// (0xEF), which says whether its spin was measured.
+    held: Option<FlightResult>,
+    /// Whether the shot's spin result marks the spin as estimated; `None`
+    /// until a spin result arrives. Read on a Mevo+ or a Mevo Gen2 only.
+    spin_estimated: Option<bool>,
     /// The latest early result.
     e8: Option<FlightResultV1>,
     /// Club data waiting for the shot's ball result.
@@ -774,6 +797,12 @@ impl<S: Read + Write> MevoSession<S> {
 
     /// Whether alignment applies to the device: a Mevo+ or a Mevo Gen2.
     fn aligns(&self) -> bool {
+        self.mevo_plus_or_gen2()
+    }
+
+    /// Whether the device is a Mevo+ or a Mevo Gen2: alignment applies, and
+    /// the measured flags of its spin and club results are read.
+    fn mevo_plus_or_gen2(&self) -> bool {
         self.model == DeviceModel::Mevo
             && matches!(self.gen_, Some(DeviceGen::MevoPlus | DeviceGen::Gen2))
     }
@@ -942,8 +971,9 @@ impl<S: Read + Write> MevoSession<S> {
 
     fn on_trigger(&mut self, out: &mut Events<'_>) {
         // The device triggered again before it finished the open shot: that
-        // shot ends here, with what it already sent.
-        if let Some(open) = self.shot.take() {
+        // shot ends here, with what it already sent and a full result still
+        // waiting for its spin result.
+        if let Some(mut open) = self.shot.take() {
             out.log(
                 Level::Debug,
                 format!(
@@ -951,6 +981,7 @@ impl<S: Read + Write> MevoSession<S> {
                     open.key.shot_number
                 ),
             );
+            self.release_held(&mut open, out);
             out.shot_finished(open.key);
         }
         let key = self.ids.next_key();
@@ -963,6 +994,8 @@ impl<S: Read + Write> MevoSession<S> {
             key,
             mode: self.mode,
             had_d4: false,
+            held: None,
+            spin_estimated: None,
             e8: None,
             club: None,
             club_sent: false,
@@ -973,6 +1006,7 @@ impl<S: Read + Write> MevoSession<S> {
     fn on_datum(&mut self, datum: ShotDatum, out: &mut Events<'_>) {
         let spin_source = self.spin_source.get();
         let model = self.model;
+        let flags = self.mevo_plus_or_gen2();
         let Some(shot) = self.shot.as_mut() else {
             return;
         };
@@ -997,55 +1031,58 @@ impl<S: Read + Write> MevoSession<S> {
             ShotDatum::Flight(_) if shot.had_d4 => {}
             ShotDatum::Flight(d4) => {
                 shot.had_d4 = true;
-                let only = convert::launch_only(&d4);
-                let mut launch = convert::launch(&d4);
-                if only {
-                    launch.backspin_rpm = None;
-                    launch.sidespin_rpm = None;
-                    launch.total_spin_rpm = None;
-                    launch.spin_axis = None;
-                }
-                let mut label = if only { "none (launch only)" } else { "D4" };
-                if model == DeviceModel::Xi {
-                    let (spin, l) = xi_spin(spin_source, shot.mode, &d4, shot.e8.as_ref());
-                    if let Some(spin) = spin {
-                        spin.apply(&mut launch);
-                        label = l;
-                    } else if !only {
-                        label = l;
+                match shot.spin_estimated {
+                    // A Mevo+ or Gen2 sends the spin result right after the
+                    // full result; it says whether the spin is measured.
+                    None if flags => shot.held = Some(d4),
+                    estimated => {
+                        send_full(shot, &d4, model, spin_source, estimated == Some(true), out)
                     }
-                }
-                out.log(Level::Info, shot_line(&shot.key, "D4", &launch, &d4, label));
-                out.launch(shot.key.clone(), launch);
-                if !only {
-                    out.flight(shot.key.clone(), convert::flight_result(&d4));
-                }
-                if let Some(club) = shot.club.take() {
-                    shot.club_sent = true;
-                    out.club(shot.key.clone(), club);
                 }
             }
             ShotDatum::FlightV1(e8) => shot.e8 = Some(e8),
             ShotDatum::Club(_) if shot.club_sent => {}
             ShotDatum::Club(ed) => {
-                let club = convert::club_data(&ed);
-                if shot.had_d4 {
+                let mut club = convert::club_data(&ed);
+                if flags && !ed.club_angles_measured() {
+                    drop_club_angles(&mut club);
+                }
+                if shot.had_d4 && shot.held.is_none() {
                     shot.club_sent = true;
                     out.club(shot.key.clone(), club);
                 } else {
                     shot.club = Some(club);
                 }
             }
+            // The shot's first spin result decides; a later one changes
+            // nothing.
+            ShotDatum::Spin(ef) if flags && shot.spin_estimated.is_none() => {
+                let estimated = ef.spin_estimated();
+                shot.spin_estimated = Some(estimated);
+                if let Some(d4) = shot.held.take() {
+                    send_full(shot, &d4, model, spin_source, estimated, out);
+                }
+            }
             ShotDatum::Spin(_) => {}
         }
     }
 
-    /// Send what the finished shot still sends (the early result's ball, the
-    /// club data held back, or an alert), then `shot.finished`.
+    /// Send the full result `shot` holds, if any, with its spin as measured:
+    /// the shot ended before its spin result arrived.
+    fn release_held(&self, shot: &mut Shot, out: &mut Events<'_>) {
+        if let Some(d4) = shot.held.take() {
+            send_full(shot, &d4, self.model, self.spin_source.get(), false, out);
+        }
+    }
+
+    /// Send what the finished shot still sends (a full result still waiting
+    /// for its spin result, the early result's ball, the club data held
+    /// back, or an alert), then `shot.finished`.
     fn finish_shot(&mut self, out: &mut Events<'_>) {
-        let Some(shot) = self.shot.take() else {
+        let Some(mut shot) = self.shot.take() else {
             return;
         };
+        self.release_held(&mut shot, out);
         let n = shot.key.shot_number;
         let mut club = shot.club;
         if !shot.had_d4 {
@@ -1353,6 +1390,66 @@ fn could_not_process(out: &mut Events<'_>, e: &ConnError) {
         }
         e => out.log(Level::Trace, format!("could not process message: {e}")),
     }
+}
+
+/// Send a full result's launch, its flight result (unless the result is
+/// launch-only) and the club data `shot` holds. With `estimated` the launch
+/// carries no spin and the flight result carries the full result's spin in
+/// `assumed`.
+fn send_full(
+    shot: &mut Shot,
+    d4: &FlightResult,
+    model: DeviceModel,
+    spin_source: SpinSource,
+    estimated: bool,
+    out: &mut Events<'_>,
+) {
+    let only = convert::launch_only(d4);
+    let mut launch = convert::launch(d4);
+    if only || estimated {
+        launch.backspin_rpm = None;
+        launch.sidespin_rpm = None;
+        launch.total_spin_rpm = None;
+        launch.spin_axis = None;
+    }
+    let mut label = if only {
+        "none (launch only)"
+    } else if estimated {
+        "estimated (in the flight's assumed)"
+    } else {
+        "D4"
+    };
+    if model == DeviceModel::Xi {
+        let (spin, l) = xi_spin(spin_source, shot.mode, d4, shot.e8.as_ref());
+        if let Some(spin) = spin {
+            spin.apply(&mut launch);
+            label = l;
+        } else if !only {
+            label = l;
+        }
+    }
+    out.log(Level::Info, shot_line(&shot.key, "D4", &launch, d4, label));
+    out.launch(shot.key.clone(), launch);
+    if !only {
+        let mut flight = convert::flight_result(d4);
+        if estimated {
+            flight.assumed = Some(convert::assumed_spin(d4));
+        }
+        out.flight(shot.key.clone(), flight);
+    }
+    if let Some(club) = shot.club.take() {
+        shot.club_sent = true;
+        out.club(shot.key.clone(), club);
+    }
+}
+
+/// Leave out of `club` the angles the device did not measure: face angle,
+/// path, attack angle and dynamic loft.
+fn drop_club_angles(club: &mut ClubData) {
+    club.face_angle = None;
+    club.path = None;
+    club.attack_angle = None;
+    club.dynamic_loft = None;
 }
 
 /// The info log line of a shot's full result.

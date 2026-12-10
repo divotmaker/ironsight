@@ -18,7 +18,9 @@ use super::*;
 use crate::addr::BusAddr;
 use crate::client::CAMERA_SETUP_TIMEOUT;
 use crate::config::{Config, SpinSource};
-use crate::protocol::{TYPE_CLUB_RESULT, TYPE_FLIGHT_RESULT, TYPE_FLIGHT_RESULT_V1};
+use crate::protocol::{
+    TYPE_CLUB_RESULT, TYPE_FLIGHT_RESULT, TYPE_FLIGHT_RESULT_V1, TYPE_SHOT_TEXT, TYPE_SPIN_RESULT,
+};
 use crate::testing::{CameraFault, FakeDevice, Shot as FakeShot, fixtures};
 
 /// A host for one test: the SDK's test host (its clock moves only when a
@@ -1726,7 +1728,7 @@ fn a_whole_mevo_plus_session_identifies_configures_arms_and_reports_a_shot() {
     assert_eq!(first.telemetry["external_power"], "false");
 
     // The Xi's result frames: the Mevo sends the same layout from the AVR.
-    let shot = run.shot(&device, &mut session, &FakeShot::xi_full_swing());
+    let shot = run.shot(&device, &mut session, &mevo_swing(false, true));
     assert_eq!(
         lifecycle(&shot),
         [
@@ -1746,6 +1748,223 @@ fn a_whole_mevo_plus_session_identifies_configures_arms_and_reports_a_shot() {
         !label.starts_with("DE ") && !label.starts_with("E7 ") && !label.starts_with("E3 ")
     }));
     run.close(session);
+}
+
+/// The Xi full swing's frames as a Mevo+ or a Mevo Gen2 sends them (early,
+/// full, club and spin result), with the spin result's estimate bit (0x04)
+/// and the club result's measured-angles bit (0x2000) as given.
+fn mevo_swing(spin_estimated: bool, club_angles_measured: bool) -> FakeShot {
+    let mut ef = fixtures::XI_SHOT_EF.to_vec();
+    if spin_estimated {
+        ef[125] |= 0x04;
+    } else {
+        ef[125] &= !0x04;
+    }
+    let mut ed = fixtures::XI_SHOT_ED.to_vec();
+    if club_angles_measured {
+        ed[3] |= 0x20;
+    } else {
+        ed[3] &= !0x20;
+    }
+    FakeShot::new(
+        63,
+        BusAddr::Avr,
+        [
+            (TYPE_FLIGHT_RESULT_V1, fixtures::XI_SHOT_E8.to_vec()),
+            (TYPE_FLIGHT_RESULT, fixtures::XI_SHOT_D4.to_vec()),
+            (TYPE_CLUB_RESULT, ed.clone()),
+            (TYPE_SPIN_RESULT, ef),
+        ],
+        ed,
+    )
+}
+
+/// Push the frames of `shot` before its first frame matching `pred`, step
+/// through 100 ms of host time, and return the shot's events so far; then
+/// push the rest and step until the shot has finished. Returns the events
+/// before and after the split.
+fn shot_in_two(
+    run: &mut Run,
+    device: &FakeDevice,
+    session: &mut MevoSession<FakeDevice>,
+    shot: &FakeShot,
+    pred: impl Fn(&crate::frame::RawFrame) -> bool,
+) -> (Vec<DeviceEvent>, Vec<DeviceEvent>) {
+    let at = shot.frames.iter().position(pred).expect("split frame");
+    let mut first = shot.clone();
+    let rest = first.frames.split_off(at);
+    let start = run.events.len();
+    device.push_shot(&first);
+    run.poll_for(session, Duration::from_millis(100))
+        .expect("poll");
+    let before = run.events[start..].to_vec();
+    let rest = FakeShot {
+        frames: rest,
+        club_reply: Vec::new(),
+    };
+    for f in &rest.frames {
+        device.push(f.src, f.type_id, f.payload.clone());
+    }
+    run.poll_until(session, |e| {
+        matches!(e, DeviceEvent::Frp(FrpBody::ShotFinished(_)))
+    });
+    let after = run.events[start + before.len()..].to_vec();
+    (before, after)
+}
+
+/// On a Mevo+ and a Mevo Gen2 the launch waits for the spin result. An
+/// estimated spin stays out of the launch and goes in the flight result's
+/// `assumed`, with the launch's signs.
+#[test]
+fn a_mevo_estimated_spin_goes_in_the_flight_assumed_not_the_launch() {
+    let d4 = crate::protocol::shot::FlightResult::decode(fixtures::XI_SHOT_D4).expect("D4");
+    for device in [FakeDevice::mevo_plus(), FakeDevice::mevo_gen2()] {
+        let mut run = Run::new();
+        let mut mevo = driver(Config::default());
+        let mut session = run
+            .connect(&mut mevo, device.clone(), full())
+            .expect("connect");
+        run.armed(&mut session);
+        let (before, after) = shot_in_two(
+            &mut run,
+            &device,
+            &mut session,
+            &mevo_swing(true, true),
+            |f| f.type_id == TYPE_SPIN_RESULT,
+        );
+        // Full and club result are in; the spin result is not.
+        assert_eq!(lifecycle(&before), ["shot.trigger"]);
+        assert_eq!(
+            lifecycle(&after),
+            ["shot.launch", "shot.flight", "shot.club", "shot.finished"]
+        );
+        let launch = launches(&after)[0].clone();
+        assert_eq!(
+            launch.launch_speed,
+            Some(flightrelay::Velocity::MetersPerSecond(d4.launch_speed))
+        );
+        assert_eq!(
+            (
+                launch.backspin_rpm,
+                launch.sidespin_rpm,
+                launch.total_spin_rpm,
+                launch.spin_axis
+            ),
+            (None, None, None, None)
+        );
+        let flight = flights(&after)[0].clone();
+        assert_eq!(flight.basis, Basis::Modeled);
+        assert_eq!(
+            flight.assumed,
+            Some(flightrelay::AssumedLaunch {
+                backspin_rpm: Some(7127),
+                sidespin_rpm: Some(652),
+                ..flightrelay::AssumedLaunch::default()
+            })
+        );
+        assert_eq!(
+            flight.carry_distance,
+            convert::flight_result(&d4).carry_distance
+        );
+    }
+}
+
+#[test]
+fn a_mevo_measured_spin_goes_out_in_the_launch() {
+    let d4 = crate::protocol::shot::FlightResult::decode(fixtures::XI_SHOT_D4).expect("D4");
+    let mut run = Run::new();
+    let mut mevo = driver(Config::default());
+    let device = FakeDevice::mevo_plus();
+    let mut session = run
+        .connect(&mut mevo, device.clone(), full())
+        .expect("connect");
+    run.armed(&mut session);
+    let shot = run.shot(&device, &mut session, &mevo_swing(false, true));
+    assert_eq!(
+        lifecycle(&shot),
+        [
+            "shot.trigger",
+            "shot.launch",
+            "shot.flight",
+            "shot.club",
+            "shot.finished"
+        ]
+    );
+    assert_eq!(*launches(&shot)[0], convert::launch(&d4));
+    assert_eq!(*flights(&shot)[0], convert::flight_result(&d4));
+    assert_eq!(flights(&shot)[0].assumed, None);
+}
+
+/// A shot whose spin result never comes sends its launch (spin as
+/// measured), flight and club when it finishes.
+#[test]
+fn a_mevo_shot_without_a_spin_result_sends_everything_when_it_finishes() {
+    let d4 = crate::protocol::shot::FlightResult::decode(fixtures::XI_SHOT_D4).expect("D4");
+    let mut run = Run::new();
+    let mut mevo = driver(Config::default());
+    let device = FakeDevice::mevo_plus();
+    let mut session = run
+        .connect(&mut mevo, device.clone(), full())
+        .expect("connect");
+    run.armed(&mut session);
+    let mut shot = mevo_swing(true, true);
+    shot.frames.retain(|f| f.type_id != TYPE_SPIN_RESULT);
+    let processed = crate::testing::shot_text("PROCESSED");
+    let (before, after) = shot_in_two(&mut run, &device, &mut session, &shot, |f| {
+        f.type_id == TYPE_SHOT_TEXT && f.payload == processed
+    });
+    assert_eq!(lifecycle(&before), ["shot.trigger"]);
+    assert_eq!(
+        lifecycle(&after),
+        ["shot.launch", "shot.flight", "shot.club", "shot.finished"]
+    );
+    assert_eq!(*launches(&after)[0], convert::launch(&d4));
+    assert_eq!(flights(&after)[0].assumed, None);
+}
+
+/// On a Mevo+ the club data leaves out the angles the club result marks as
+/// not measured; an Xi sends them all.
+#[test]
+fn unmeasured_club_angles_are_left_out_on_a_mevo() {
+    let ed = crate::protocol::shot::ClubResult::decode(fixtures::XI_SHOT_ED).expect("ED");
+    let full_club = convert::club_data(&ed);
+    for (device, measured) in [
+        (FakeDevice::mevo_plus(), false),
+        (FakeDevice::mevo_plus(), true),
+        (FakeDevice::xi(), false),
+    ] {
+        let mut run = Run::new();
+        let mut mevo = driver(Config::default());
+        let mut session = run
+            .connect(&mut mevo, device.clone(), full())
+            .expect("connect");
+        run.armed(&mut session);
+        let shot = run.shot(&device, &mut session, &mevo_swing(false, measured));
+        let club = clubs(&shot)[0].clone();
+        if measured || session.model() == DeviceModel::Xi {
+            assert_eq!(club, full_club, "measured {measured}");
+        } else {
+            assert_eq!(
+                (
+                    club.face_angle,
+                    club.path,
+                    club.attack_angle,
+                    club.dynamic_loft
+                ),
+                (None, None, None, None)
+            );
+            assert_eq!(
+                ClubData {
+                    face_angle: full_club.face_angle,
+                    path: full_club.path,
+                    attack_angle: full_club.attack_angle,
+                    dynamic_loft: full_club.dynamic_loft,
+                    ..club
+                },
+                full_club
+            );
+        }
+    }
 }
 
 #[test]

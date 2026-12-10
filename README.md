@@ -346,6 +346,15 @@ What it sends:
   - Without a full result, the early result (`E8`) makes the shot when
     `use_estimated = true`; a shot the device did not read raises a
     `bus.alert` and sends no ball.
+  - Mevo+ and Mevo Gen2: `shot.launch` and `shot.club` carry only what the
+    device measured. The launch, flight and club wait for the shot's spin
+    result (`EF`), which follows the full result within a few milliseconds,
+    and go out in the same order when it arrives; a shot that ends without
+    one sends them then, with the full result's spin in the launch. When the
+    spin result marks the spin as estimated, `shot.launch` carries no spin
+    and `shot.flight` carries the full result's backspin and sidespin in
+    `assumed`. When the club result marks the club angles as not measured,
+    `shot.club` leaves out face angle, path, attack angle and dynamic loft.
   - Xi only, `spin_source`: `d4` (the default, the spin FS Golf displays),
     `e8` (the early result's total spin, split by the full result's axis when
     the shot has club data, otherwise sent alone with no axis) or `auto`
