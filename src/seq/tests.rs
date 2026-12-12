@@ -557,9 +557,9 @@ fn run_avr(settings: AvrSettings) -> Vec<(u8, String)> {
     wire
 }
 
-/// The Mevo+ full configuration: ball type, track fraction and tee
-/// height, each followed by B0, then the mode and the radar
-/// calibration, each followed by B0.
+/// The Mevo+ full configuration: ball type, track fraction, tee height
+/// and the club category (-1, no club), each followed by B0, then the
+/// mode and the radar calibration, each followed by B0.
 #[test]
 fn mevo_settings_frames() {
     use crate::protocol::config::MODE_LIMITED_FLIGHT;
@@ -568,6 +568,7 @@ fn mevo_settings_frames() {
         ball_type: 1,
         track_fraction: 0.8,
         tee_height_m: 0.0381,
+        club: Some(MevoClub::Other),
         radar_cal: RadarCal {
             range_mm: 2438,
             height_mm: 0,
@@ -582,6 +583,8 @@ fn mevo_settings_frames() {
             "BF 0800000f 0000666666",
             "B0 0100",
             "BF 08000026 fffc4e075f",
+            "B0 0100",
+            "BF 06000016 ffffff",
             "B0 0100",
             "A5 020009",
             "B0 0100",
@@ -598,6 +601,7 @@ fn mevo_settings_params_in_order() {
         ball_type: 0,
         track_fraction: 0.6,
         tee_height_m: 0.05,
+        club: Some(MevoClub::Wedge),
         radar_cal: RadarCal {
             range_mm: 3048,
             height_mm: 25,
@@ -617,8 +621,49 @@ fn mevo_settings_params_in_order() {
             (0x06, "Int24(0)".to_string()),
             (0x0F, "Float40(0.6)".to_string()),
             (0x26, "Float40(0.05)".to_string()),
+            (0x16, "Int24(2)".to_string()),
         ]
     );
+    // Without a club, param 0x16 is not written.
+    let none = MevoSettings::new(5, 0, 0.6, 0.05, settings.radar_cal.clone());
+    assert_eq!(none.club, None);
+    assert_eq!(none.params().len(), 3);
+    assert_eq!(none.with_club(MevoClub::Wedge), settings);
+}
+
+/// Each club category's param 0x16 value.
+#[test]
+fn mevo_club_param_values() {
+    for (club, hex) in [
+        (MevoClub::Driver, "000000"),
+        (MevoClub::WoodOrIron, "000001"),
+        (MevoClub::Wedge, "000002"),
+        (MevoClub::Other, "ffffff"),
+    ] {
+        assert_eq!(
+            hex_of(&club.param().encode()),
+            format!("06000016{hex}"),
+            "{club:?}"
+        );
+    }
+}
+
+/// A club change sends the param 0x16 write alone between two config
+/// gates: no mode and no radar calibration.
+#[test]
+fn club_only_frames() {
+    let (mut seq, mut pending) = AvrConfigSequencer::params_only(vec![MevoClub::Driver.param()]);
+    let mut wire = Vec::new();
+    while let Some(Action::Send(cmd, dest)) = pending.pop() {
+        assert!(pending.is_empty());
+        assert_eq!(dest, BusAddr::Avr);
+        let f = cmd.encode(dest);
+        wire.push((f.type_id, hex_of(&f.payload)));
+        assert!(wire.len() < 8, "did not finish");
+        pending = seq.feed(&xi_reply(f.type_id, &f.payload), t0());
+    }
+    assert!(seq.is_complete());
+    assert_eq!(wire, frames(&["B0 0100", "BF 06000016 000000", "B0 0100"]));
 }
 
 /// A mode change sends the mode alone between two config gates.

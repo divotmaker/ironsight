@@ -82,6 +82,6 @@ pub use flightrelay;
 pub use frame::{FrameSplitter, RawFrame};
 pub use protocol::{Command, Message};
 pub use seq::{
-    AvrSettings, AvrSync, DspSync, MevoSettings, PiSync, ShotData, ShotDatum, XiSettings,
+    AvrSettings, AvrSync, DspSync, MevoClub, MevoSettings, PiSync, ShotData, ShotDatum, XiSettings,
     XiShotType,
 };

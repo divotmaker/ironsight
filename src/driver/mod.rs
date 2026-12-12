@@ -9,7 +9,29 @@
 //! the device for the detected model in the mode of the host's `golfer.turn`
 //! hints (full swing when there is no mode hint). A later mode hint
 //! reconfigures it; no mode hint keeps the mode it has. The device has no
-//! handedness or club setting. It sends:
+//! handedness setting.
+//!
+//! On a Mevo+ or a Mevo Gen2 the session also sets the club in hand from
+//! the hints' club: param 0x16, the club category the device uses when it
+//! measures club data ([`MevoClub`]):
+//!
+//! | Club | Param 0x16 |
+//! |---|---|
+//! | Driver, mini driver | 0 |
+//! | Fairway woods, hybrids, irons | 1 |
+//! | Wedges: pitching, gap, sand, lob | 2 |
+//! | Putter, or no club | -1 |
+//!
+//! The connect writes it with the full settings. A club in another category
+//! disarms the device, writes param 0x16 alone and re-arms it (with a mode
+//! change of the same hints, after one disarm and before one arm); a club in
+//! the same category sends nothing. A change while a shot is open, while
+//! aligning or before the first arm waits, like a mode change, until the
+//! device is armed again. The Xi (whose param 0x16 is its shot type) and
+//! the X2 take no club. The camera starts with streaming (0x81 `[01 03]`)
+//! and PI param 0x02 is written as 0 after each camera configuration.
+//!
+//! It sends:
 //!
 //! - status for its `bus.actor`: the `not_armed` blocker until it is armed
 //!   and from each trigger until it re-arms; the `tilt` and `roll`
@@ -110,7 +132,7 @@ use flightrelay::driver::{
     Activity, ConnectCtx, DeviceIdentity, DeviceStatus, DriverInfo, Events, FrpDriver, FrpSession,
     IDLE, Level, Live, RawProfile, ShotIds, Stopped, TurnHints,
 };
-use flightrelay::{ClubData, Launch, blockers};
+use flightrelay::{Club, ClubData, Launch, blockers};
 use flightrelay::{Mode, RawDir, RawFrame, Severity, ShotKey, Source};
 
 use crate::addr::BusAddr;
@@ -125,7 +147,7 @@ use crate::protocol::{
     Message, TYPE_DSP_DEBUG, TYPE_FLIGHT_RESULT, TYPE_FLIGHT_RESULT_V1, TYPE_TEXT,
     carries_identity, is_bulk_shot_data,
 };
-use crate::seq::ShotDatum;
+use crate::seq::{MevoClub, ShotDatum};
 
 /// How long the TCP connect may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -346,6 +368,7 @@ impl Mevo {
             .map(crate::protocol::handshake::DspQueryResp::device_gen);
         let level = LevelLimits::for_device(model, gen_);
         let mode = ctx.hints().mode.unwrap_or(Mode::Full);
+        let club = mevo_club(ctx.hints().club);
         let mut session = MevoSession {
             client,
             identity,
@@ -359,6 +382,8 @@ impl Mevo {
             results,
             mode,
             pending_mode: None,
+            club,
+            pending_club: None,
             shot: None,
             fusion_cam: None,
             fusion_on: false,
@@ -566,6 +591,11 @@ pub struct MevoSession<S: Read + Write> {
     mode: Mode,
     /// A mode change waiting for the device to be idle.
     pending_mode: Option<Mode>,
+    /// The club category the device is set to (or being set to); written
+    /// on a Mevo only.
+    club: MevoClub,
+    /// A club category change waiting for the device to be idle.
+    pending_club: Option<MevoClub>,
     shot: Option<Shot>,
     /// The Fusion camera config the camera mode calls for: `None` in
     /// standard mode, and once the device did not finish a Fusion setup
@@ -611,21 +641,55 @@ impl<S: Read + Write> MevoSession<S> {
         self.mode
     }
 
+    /// The club category the device is set to, or being set to.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn club(&self) -> MevoClub {
+        self.club
+    }
+
+    /// Whether the device takes the club in hand (param 0x16): a Mevo+ or
+    /// a Mevo Gen2, not the Xi or the X2.
+    fn takes_club(&self) -> bool {
+        self.model == DeviceModel::Mevo
+    }
+
+    /// Whether a change can be configured at once: the device is armed
+    /// (no shot open) and no alignment is under way or asked for.
+    fn can_reconfigure(&self) -> bool {
+        self.client.is_armed() && !self.aligning && !self.align_wanted
+    }
+
     fn take_hints(&mut self, hints: TurnHints, out: &mut Events<'_>) {
-        if hints.handedness.is_some() || hints.club.is_some() {
+        let takes_club = self.takes_club();
+        if hints.handedness.is_some() || (hints.club.is_some() && !takes_club) {
             out.log(
                 Level::Debug,
-                format!(
-                    "handedness {:?} and club {:?} don't apply to the device",
-                    hints.handedness, hints.club
-                ),
+                if takes_club {
+                    format!(
+                        "handedness {:?} doesn't apply to the device",
+                        hints.handedness
+                    )
+                } else {
+                    format!(
+                        "handedness {:?} and club {:?} don't apply to the device",
+                        hints.handedness, hints.club
+                    )
+                },
             );
         }
-        let Some(new) = hints.mode else {
-            return;
-        };
+        let mode_now = hints.mode.is_some_and(|new| self.take_mode(new, out));
+        let club_now = takes_club && self.take_club(hints.club, out);
+        if mode_now || club_now {
+            self.queue_change(mode_now, club_now, out);
+        }
+    }
+
+    /// Take a mode hint. Returns whether the mode is to be configured now;
+    /// a change that has to wait is kept in `pending_mode`.
+    fn take_mode(&mut self, new: Mode, out: &mut Events<'_>) -> bool {
         if new == self.mode && self.pending_mode.is_none() {
-            return;
+            return false;
         }
         let label = self.config.wire_label(self.model, new);
         if !self.config.changes_wire(self.model, self.mode, new) {
@@ -638,20 +702,68 @@ impl<S: Read + Write> MevoSession<S> {
             );
             self.mode = new;
             self.pending_mode = None;
-        } else if self.client.is_armed() && !self.aligning && !self.align_wanted {
+            false
+        } else if self.can_reconfigure() {
             out.log(
                 Level::Info,
                 format!("mode change: {} -> {new} wire={label}", self.mode),
             );
             self.mode = new;
             self.pending_mode = None;
-            self.queue_configure(true, out);
+            true
         } else {
             out.log(
                 Level::Info,
                 format!("deferred mode change to {new} (operation in progress)"),
             );
             self.pending_mode = Some(new);
+            false
+        }
+    }
+
+    /// Take the club of a hint (`None`: no club known). Returns whether the
+    /// club category is to be written now; a change that has to wait is
+    /// kept in `pending_club`. A club in the category the device has sends
+    /// nothing and drops a waiting change.
+    fn take_club(&mut self, club: Option<Club>, out: &mut Events<'_>) -> bool {
+        let new = mevo_club(club);
+        if new == self.club {
+            if self.pending_club.take().is_some() {
+                out.log(
+                    Level::Debug,
+                    format!("club {}: deferred club change dropped", club_name(club)),
+                );
+            }
+            return false;
+        }
+        if self.pending_club == Some(new) {
+            return false;
+        }
+        if self.can_reconfigure() {
+            out.log(
+                Level::Info,
+                format!(
+                    "club change: {} -> {} ({}) param 0x16={}",
+                    club_label(self.club),
+                    club_label(new),
+                    club_name(club),
+                    new.param_value()
+                ),
+            );
+            self.club = new;
+            self.pending_club = None;
+            true
+        } else {
+            out.log(
+                Level::Info,
+                format!(
+                    "deferred club change to {} ({}) (operation in progress)",
+                    club_label(new),
+                    club_name(club)
+                ),
+            );
+            self.pending_club = Some(new);
+            false
         }
     }
 
@@ -698,7 +810,7 @@ impl<S: Read + Write> MevoSession<S> {
                     self.config.wire_label(self.model, self.mode)
                 ),
             );
-            self.queue_configure(false, out);
+            self.queue_configure(out);
         } else if self.model == DeviceModel::X2 {
             out.log(
                 Level::Info,
@@ -707,16 +819,23 @@ impl<S: Read + Write> MevoSession<S> {
                     self.config.wire_label(self.model, self.mode)
                 ),
             );
-            self.queue_configure(false, out);
+            self.queue_configure(out);
         } else {
             self.fusion_cam = match self.config.camera_mode() {
                 CameraMode::Standard => None,
                 CameraMode::Fusion => Some(CamConfig::fusion_preset()),
                 CameraMode::RawFusion => Some(CamConfig::raw_fusion_preset()),
             };
+            out.log(
+                Level::Info,
+                format!(
+                    "club in hand: {} param 0x16={}",
+                    club_label(self.club),
+                    self.club.param_value()
+                ),
+            );
             out.phase("configuring");
-            self.client
-                .configure_avr(self.config.mevo_settings(self.mode));
+            self.client.configure_avr(self.mevo_full_settings());
             self.client.configure_cam(CamConfig::warmup_preset());
             self.client.arm();
         }
@@ -724,50 +843,110 @@ impl<S: Read + Write> MevoSession<S> {
 
     // -- Poll ----------------------------------------------------------------
 
-    /// Queue the configuration for the current mode, then an arm. A Mevo+
-    /// or X2 gets the mode alone on a mode change and its full settings
-    /// otherwise; the Xi gets its configuration (the full set on the connection's first
-    /// one, the mode set after that).
-    fn queue_configure(&mut self, mode_change: bool, out: &mut Events<'_>) {
+    /// The full settings for the current mode: on a Mevo with the club
+    /// category, on an X2 without.
+    fn mevo_full_settings(&self) -> crate::AvrSettings {
+        let settings = self.config.mevo_full_settings(self.mode);
+        if self.takes_club() {
+            settings.with_club(self.club).into()
+        } else {
+            settings.into()
+        }
+    }
+
+    /// Queue the connect configuration of an Xi or an X2, then an arm: the
+    /// Xi's configuration (the full set on the connection's first one), the
+    /// X2's full settings.
+    fn queue_configure(&mut self, out: &mut Events<'_>) {
         out.phase("configuring");
         match self.model {
             DeviceModel::Xi => self.client.configure_xi(self.config.xi_settings(self.mode)),
-            DeviceModel::Mevo | DeviceModel::X2 if mode_change => self
-                .client
-                .configure_avr(self.config.mevo_mode_settings(self.mode)),
-            DeviceModel::Mevo | DeviceModel::X2 => self
-                .client
-                .configure_avr(self.config.mevo_settings(self.mode)),
+            DeviceModel::Mevo | DeviceModel::X2 => {
+                let settings = self.mevo_full_settings();
+                self.client.configure_avr(settings);
+            }
         }
         self.client.arm();
         self.update_status(out, |s| set_ready(s, false));
     }
 
-    /// Apply a mode change that waited for the device to be idle. While
-    /// aligning it keeps waiting, for the arm that ends the alignment.
-    fn apply_pending_mode(&mut self, out: &mut Events<'_>) {
+    /// Queue a change, then an arm: the mode (`mode`; the Xi's mode block,
+    /// a Mevo's or X2's mode alone) and the club category (`club`; the
+    /// param 0x16 write alone). The client disarms an armed device before
+    /// the first.
+    fn queue_change(&mut self, mode: bool, club: bool, out: &mut Events<'_>) {
+        out.phase("configuring");
+        if mode {
+            match self.model {
+                DeviceModel::Xi => self.client.configure_xi(self.config.xi_settings(self.mode)),
+                DeviceModel::Mevo | DeviceModel::X2 => self
+                    .client
+                    .configure_avr(self.config.mevo_mode_settings(self.mode)),
+            }
+        }
+        if club {
+            self.client.configure_club(self.club);
+        }
+        self.client.arm();
+        self.update_status(out, |s| set_ready(s, false));
+    }
+
+    /// Apply a mode or club change that waited for the device to be idle.
+    /// While aligning it keeps waiting, for the arm that ends the
+    /// alignment.
+    fn apply_pending(&mut self, out: &mut Events<'_>) {
         if self.aligning {
             return;
         }
+        let mode = self.apply_pending_mode(out);
+        let club = self.apply_pending_club(out);
+        if mode || club {
+            self.queue_change(mode, club, out);
+        }
+    }
+
+    /// Take the mode change that waited, if any. Returns whether it changes
+    /// what is sent.
+    fn apply_pending_mode(&mut self, out: &mut Events<'_>) -> bool {
         let Some(target) = self.pending_mode.take() else {
-            return;
+            return false;
         };
         let label = self.config.wire_label(self.model, target);
         let changes = self.config.changes_wire(self.model, self.mode, target);
-        let mode_change = target != self.mode;
         self.mode = target;
         if !changes {
             out.log(
                 Level::Info,
                 format!("deferred mode change to {target} -- device stays in {label}"),
             );
-            return;
+            return false;
         }
         out.log(
             Level::Info,
             format!("applying deferred mode change to {target} wire={label}"),
         );
-        self.queue_configure(mode_change, out);
+        true
+    }
+
+    /// Take the club category change that waited, if any. Returns whether
+    /// it is to be written.
+    fn apply_pending_club(&mut self, out: &mut Events<'_>) -> bool {
+        let Some(target) = self.pending_club.take() else {
+            return false;
+        };
+        if target == self.club {
+            return false;
+        }
+        out.log(
+            Level::Info,
+            format!(
+                "applying deferred club change to {} param 0x16={}",
+                club_label(target),
+                target.param_value()
+            ),
+        );
+        self.club = target;
+        true
     }
 
     /// Apply the Fusion camera config once the camera has warmed up, between
@@ -875,7 +1054,7 @@ impl<S: Read + Write> MevoSession<S> {
                 );
                 out.phase("measuring");
                 self.update_status(out, |s| set_ready(s, true));
-                self.apply_pending_mode(out);
+                self.apply_pending(out);
             }
             BinaryEvent::Trigger => self.on_trigger(out),
             BinaryEvent::ShotDatum(datum) => self.on_datum(datum, out),
@@ -886,7 +1065,7 @@ impl<S: Read + Write> MevoSession<S> {
                 // alignment config that follows disarms it again.
                 let ready = !self.aligning;
                 self.update_status(out, |s| set_ready(s, ready));
-                self.apply_pending_mode(out);
+                self.apply_pending(out);
             }
             BinaryEvent::Keepalive(status) => {
                 let level = self.level;
@@ -1194,11 +1373,13 @@ impl<S: Read + Write> FrpSession for MevoSession<S> {
         Ok(next)
     }
 
-    /// Take the mode of a new `golfer.turn`'s hints. A mode that changes
-    /// what is sent to the device reconfigures and re-arms it (at once when
-    /// it is armed, else once it is idle); one that does not (Xi chipping
-    /// and putting) is only recorded. No mode hint keeps the mode the device
-    /// has. The device has no handedness or club setting.
+    /// Take the mode and club of a new `golfer.turn`'s hints. A mode that
+    /// changes what is sent to the device reconfigures and re-arms it (at
+    /// once when it is armed, else once it is idle); one that does not (Xi
+    /// chipping and putting) is only recorded. No mode hint keeps the mode
+    /// the device has. On a Mevo+ or a Mevo Gen2, a club in another
+    /// category writes param 0x16 the same way. The device has no
+    /// handedness setting.
     fn hints(&mut self, hints: &TurnHints, out: &mut Events<'_>) -> Result<(), Error> {
         self.take_hints(*hints, out);
         Ok(())
@@ -1243,6 +1424,62 @@ impl<S: Read + Write> FrpSession for MevoSession<S> {
     fn close(mut self, out: &mut Events<'_>) {
         self.wire.emit(out, &mut self.results, true);
     }
+}
+
+/// The Mevo club category of the club in hand (`None`: no club known): the
+/// driver (and mini driver), the fairway woods, hybrids and irons, the
+/// wedges (pitching, gap, sand and lob), and the putter or any other club.
+fn mevo_club(club: Option<Club>) -> MevoClub {
+    match club {
+        Some(Club::Driver | Club::MiniDriver) => MevoClub::Driver,
+        Some(
+            Club::Wood2
+            | Club::Wood3
+            | Club::Wood4
+            | Club::Wood5
+            | Club::Wood6
+            | Club::Wood7
+            | Club::Wood8
+            | Club::Wood9
+            | Club::Hybrid1
+            | Club::Hybrid2
+            | Club::Hybrid3
+            | Club::Hybrid4
+            | Club::Hybrid5
+            | Club::Hybrid6
+            | Club::Hybrid7
+            | Club::Hybrid8
+            | Club::Hybrid9
+            | Club::Iron1
+            | Club::Iron2
+            | Club::Iron3
+            | Club::Iron4
+            | Club::Iron5
+            | Club::Iron6
+            | Club::Iron7
+            | Club::Iron8
+            | Club::Iron9,
+        ) => MevoClub::WoodOrIron,
+        Some(Club::PitchingWedge | Club::GapWedge | Club::SandWedge | Club::LobWedge) => {
+            MevoClub::Wedge
+        }
+        _ => MevoClub::Other,
+    }
+}
+
+/// A club category for log lines.
+fn club_label(club: MevoClub) -> &'static str {
+    match club {
+        MevoClub::Driver => "driver",
+        MevoClub::WoodOrIron => "wood/hybrid/iron",
+        MevoClub::Wedge => "wedge",
+        _ => "putter/none",
+    }
+}
+
+/// A club hint for log lines: its code, or `none`.
+fn club_name(club: Option<Club>) -> String {
+    club.map_or_else(|| "none".to_owned(), |c| c.to_string())
 }
 
 /// `v` as printed with one decimal, the device's resolution, so a change

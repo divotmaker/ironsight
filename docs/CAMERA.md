@@ -532,5 +532,6 @@ the Mevo Gen2; the Gen2 hasn't yet been confirmed on hardware.
 ### Minimal camera setup
 
 If port 1258 is not needed, you can still start the camera via the binary
-protocol alone (0x81 CAM_STATE `[01 01]` on port 5100) as part of the normal
-handshake. The GVP will run but no JSON coordination occurs.
+protocol alone (0x81 CAM_STATE on port 5100) as part of the normal
+handshake: ironsight sends `[01 03]` (start with streaming) after each camera
+configuration, then PI param 0x02 = 0. The GVP will run but no JSON coordination occurs.

@@ -119,8 +119,8 @@ required for operation. The device arms without them. See Section 7 for a minima
 handshake.
 
 **Note**: PI param reads use IDs 0x0A, 0x01, 0x07, 0x08, 0x09, 0x06, 0x0B, 0x03,
-0x04, 0x05 (10 read params). ID 0x02 is a PI *write* param (keepalive interval),
-not a read param — do not send it as a ParamReadReq.
+0x04, 0x05 (10 read params). ID 0x02 is a PI *write* param (written as 0 after
+the camera start), not a read param — do not send it as a ParamReadReq.
 
 ### 2.4 Phase 4 — Post-Sync Configuration (~100 ms + retries)
 
@@ -131,7 +131,7 @@ config commit**, not just at the start/end.
 | Dir | Type | Payload | Notes |
 | --- | ---- | ------- | ----- |
 | | | **&times;N per BF param:** | |
-| APP&rarr;AVR | 0xBF | param write | Ball type, tee height, track%, etc. |
+| APP&rarr;AVR | 0xBF | param write | Ball type (0x06), track% (0x0F), tee height (0x26), club in hand (0x16) |
 | AVR&rarr;APP | 0x95 | `[02 30 3F]` | CONFIG_ACK for BF |
 | APP&rarr;AVR | 0xB0 | `[01 00]` | Config commit |
 | AVR&rarr;APP | 0x95 | `[02 30 30]` | CONFIG_ACK for B0 |
@@ -166,14 +166,14 @@ Final camera and PI configuration after AVR config completes.
 | PI&rarr;APP | 0x95 | `[02 12 02]` | Acks 0x82 cam config |
 | APP&rarr;PI | 0x83 | `[02 01 05]` | Camera config request |
 | PI&rarr;APP | 0x82 | 52B | Current config readback |
-| APP&rarr;PI | 0x81 | `[01 01]` | Start camera |
+| APP&rarr;PI | 0x81 | `[01 03]` | Start camera with streaming |
 | PI&rarr;APP | 0x95 | `[02 12 01]` | Acks 0x81 cam state |
 | APP&rarr;PI | 0x82 | 52B | Final camera config |
 | APP&rarr;PI | 0x83 | `[02 01 05]` | Config request |
 | PI&rarr;APP | 0x82 | 52B | Readback |
-| APP&rarr;PI | 0x81 | `[01 01]` | Confirm camera start |
+| APP&rarr;PI | 0x81 | `[01 03]` | Confirm camera start |
 | PI&rarr;APP | 0x95 | `[02 12 01]` | Acks 0x81 |
-| APP&rarr;PI | 0xBF | PI param (0x0002 = 10) | PI keepalive/timeout interval |
+| APP&rarr;PI | 0xBF | PI param (0x0002 = 0) | PI param 0x0002 |
 | PI&rarr;APP | 0x95 | `[02 12 3F]` | Acks 0xBF param write |
 
 ### 2.6 Phase 6 — ARM (~170 ms)
@@ -417,6 +417,18 @@ Key writable parameters (see WIRE.md &sect;6.3 for encoding):
 | 0x0006 | INT24 | Ball type (0=Standard, 1=RCT) |
 | 0x000F | FLOAT40 | Minimum track percentage (0.6–1.0) |
 | 0x0026 | FLOAT40 | Driver tee height (meters) |
+| 0x0016 | INT24 | Club in hand: 0 driver, 1 fairway wood/hybrid/iron, 2 wedge, -1 putter or none |
+
+A change of club to another category is the param 0x0016 write alone, between
+a disarm and a re-arm:
+
+```
+APP→AVR  0xB0   [01 00]                         disarm
+APP→AVR  0xB0   [01 00]                         config gate
+APP→AVR  0xBF   [06 00 00 16 VV VV VV]          club category
+APP→AVR  0xB0   [01 00]                         config commit
+APP→AVR  0xB0   [01 01]                         re-arm
+```
 
 Radar calibration (0xA4) bytes 1-2 carry sensor-to-tee distance in mm; byte 4
 carries `floor(surfaceHeight_inches * 25.4)`.

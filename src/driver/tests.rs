@@ -2723,3 +2723,289 @@ fn alignment_does_not_apply_to_other_models() {
         assert!(status(&run.events).blockers.is_empty(), "{name}");
     }
 }
+
+// -- Mevo: the club in hand (param 0x16) and the camera start --------------
+
+/// The param 0x16 writes to the AVR from frame `from` on, as signed values.
+fn club_writes(device: &FakeDevice, from: usize) -> Vec<i32> {
+    device.sent()[from..]
+        .iter()
+        .filter(|f| f.dest == BusAddr::Avr && f.type_id == 0xBF && f.payload.get(3) == Some(&0x16))
+        .map(|f| crate::codec::read_int24(&f.payload, 4).expect("INT24"))
+        .collect()
+}
+
+/// The AVR frames sent from frame `from` on, without status polls.
+fn avr_frames(device: &FakeDevice, from: usize) -> Vec<(u8, Vec<u8>)> {
+    device.sent()[from..]
+        .iter()
+        .filter(|f| f.dest == BusAddr::Avr && f.type_id != 0xAA)
+        .map(|f| (f.type_id, f.payload.clone()))
+        .collect()
+}
+
+fn club(club: flightrelay::Club) -> TurnHints {
+    full().with_club(club)
+}
+
+#[test]
+fn the_club_category_of_each_club() {
+    use flightrelay::Club;
+    for c in Club::ALL {
+        let want = match c {
+            Club::Driver | Club::MiniDriver => 0,
+            Club::PitchingWedge | Club::GapWedge | Club::SandWedge | Club::LobWedge => 2,
+            Club::Putter => -1,
+            _ => 1,
+        };
+        assert_eq!(mevo_club(Some(*c)).param_value(), want, "{c}");
+    }
+    assert_eq!(mevo_club(None).param_value(), -1);
+}
+
+/// A Mevo+ and a Mevo Gen2 connect with the club category in the full
+/// settings, after the tee height and before the mode: the hinted club's,
+/// or -1 with no club. The X2 gets no param 0x16.
+#[test]
+fn a_mevo_connect_writes_the_club_category_and_an_x2_connect_does_not() {
+    use flightrelay::Club;
+    for (device, hints, want) in [
+        (FakeDevice::mevo_plus(), club(Club::Driver), vec![0]),
+        (FakeDevice::mevo_plus(), club(Club::Iron7), vec![1]),
+        (FakeDevice::mevo_gen2(), club(Club::SandWedge), vec![2]),
+        (FakeDevice::mevo_plus(), club(Club::Putter), vec![-1]),
+        (FakeDevice::mevo_gen2(), full(), vec![-1]),
+        (FakeDevice::x2(), club(Club::Driver), vec![]),
+    ] {
+        let mut run = Run::new();
+        let mut mevo = driver(Config::default());
+        let mut session = run
+            .connect(&mut mevo, device.clone(), hints)
+            .expect("connect");
+        run.armed(&mut session);
+        assert_eq!(club_writes(&device, 0), want, "{hints:?}");
+        if want.is_empty() {
+            continue;
+        }
+        let params: Vec<u8> = avr_frames(&device, 0)
+            .iter()
+            .filter(|(t, _)| *t == 0xBF)
+            .map(|(_, p)| p[3])
+            .collect();
+        assert_eq!(params, [0x06, 0x0F, 0x26, 0x16], "{hints:?}");
+    }
+}
+
+/// A club change to another category disarms, writes param 0x16 alone
+/// between two config gates and re-arms; a club in the same category
+/// sends nothing.
+#[test]
+fn a_mevo_club_change_writes_the_category_alone_and_one_in_the_same_category_nothing() {
+    use flightrelay::Club;
+    let mut run = Run::new();
+    let mut mevo = driver(Config::default());
+    let device = FakeDevice::mevo_plus();
+    let mut session = run
+        .connect(&mut mevo, device.clone(), club(Club::Iron7))
+        .expect("connect");
+    run.armed(&mut session);
+
+    // Same category: nothing is sent.
+    let mark = device.sent().len();
+    for c in [Club::Iron5, Club::Wood3, Club::Hybrid4] {
+        run.hints(&mut session, &club(c));
+    }
+    run.poll_for(&mut session, Duration::from_secs(1))
+        .expect("poll");
+    assert_eq!(avr_frames(&device, mark), Vec::new());
+    assert_eq!(session.club(), MevoClub::WoodOrIron);
+
+    // Another category: disarm, gate, the write and its commit, arm.
+    let armed = arms(&device);
+    let mark = device.sent().len();
+    run.hints(&mut session, &club(Club::Driver));
+    run.poll_until(&mut session, |_| arms(&device) == armed + 1);
+    run.armed(&mut session);
+    assert_eq!(
+        avr_frames(&device, mark),
+        [
+            (0xB0, vec![0x01, 0x00]),
+            (0xB0, vec![0x01, 0x00]),
+            (0xBF, vec![0x06, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00]),
+            (0xB0, vec![0x01, 0x00]),
+            (0xB0, vec![0x01, 0x01]),
+        ]
+    );
+    assert_eq!(session.club(), MevoClub::Driver);
+    assert!(logged(
+        &run.events,
+        Level::Info,
+        "club change: wood/hybrid/iron -> driver (DR) param 0x16=0"
+    ));
+
+    // No club: -1.
+    let armed = arms(&device);
+    let mark = device.sent().len();
+    run.hints(&mut session, &full());
+    run.poll_until(&mut session, |_| arms(&device) == armed + 1);
+    assert_eq!(club_writes(&device, mark), [-1]);
+}
+
+/// A mode and a club change in one turn go out together: one disarm, the
+/// mode, the club category, one arm.
+#[test]
+fn a_mevo_mode_and_club_change_together_share_one_disarm_and_arm() {
+    use flightrelay::Club;
+    let mut run = Run::new();
+    let config = Config::default();
+    let mut mevo = driver(config.clone());
+    let device = FakeDevice::mevo_plus();
+    let mut session = run
+        .connect(&mut mevo, device.clone(), club(Club::Iron7))
+        .expect("connect");
+    run.armed(&mut session);
+    let armed = arms(&device);
+    let mark = device.sent().len();
+    run.hints(
+        &mut session,
+        &TurnHints::default()
+            .with_mode(Mode::Chipping)
+            .with_club(Club::LobWedge),
+    );
+    run.poll_until(&mut session, |_| arms(&device) == armed + 1);
+    run.armed(&mut session);
+    let types: Vec<u8> = avr_frames(&device, mark).iter().map(|(t, _)| *t).collect();
+    assert_eq!(types, [0xB0, 0xB0, 0xA5, 0xB0, 0xB0, 0xBF, 0xB0, 0xB0]);
+    assert_eq!(club_writes(&device, mark), [2]);
+    assert_eq!(session.mode(), Mode::Chipping);
+}
+
+/// A club change while a shot is open waits for the shot to finish, then
+/// writes param 0x16 after the shot's own re-arm. A change back to the
+/// category the device has drops it.
+#[test]
+fn a_mevo_club_change_during_a_shot_is_applied_when_the_shot_completes() {
+    use flightrelay::Club;
+    let mut run = Run::new();
+    let mut mevo = driver(Config::default());
+    let device = FakeDevice::mevo_plus();
+    let mut session = run
+        .connect(&mut mevo, device.clone(), club(Club::Driver))
+        .expect("connect");
+    run.armed(&mut session);
+    let armed = arms(&device);
+
+    let (trigger, rest) = split_trigger(&mevo_swing(false, true));
+    device.push(trigger.src, trigger.type_id, trigger.payload);
+    run.poll_until(&mut session, |e| {
+        matches!(e, DeviceEvent::Frp(FrpBody::ShotTrigger(_)))
+    });
+    let mark = device.sent().len();
+    run.hints(&mut session, &club(Club::GapWedge));
+    for _ in 0..5 {
+        run.poll(&mut session).expect("poll");
+    }
+    // Deferred: nothing is sent while the shot is open.
+    assert_eq!(device.sent().len(), mark);
+    assert_eq!(session.club(), MevoClub::Driver);
+    assert!(logged(
+        &run.events,
+        Level::Info,
+        "deferred club change to wedge (GW)"
+    ));
+
+    run.shot(&device, &mut session, &rest);
+    run.poll_until(&mut session, |_| arms(&device) == armed + 2);
+    run.armed(&mut session);
+    assert_eq!(session.club(), MevoClub::Wedge);
+    assert_eq!(club_writes(&device, mark), [2]);
+    // Written after the shot's own re-arm.
+    let sent = device.sent();
+    let result_request = sent[mark..]
+        .iter()
+        .position(|f| f.type_id == 0x6D)
+        .expect("0x6D");
+    let write = sent[mark..]
+        .iter()
+        .position(|f| f.type_id == 0xBF && f.payload.get(3) == Some(&0x16))
+        .expect("club write");
+    assert!(write > result_request);
+
+    // A change back to the current category during a shot is dropped.
+    let (trigger, rest) = split_trigger(&mevo_swing(false, true));
+    device.push(trigger.src, trigger.type_id, trigger.payload);
+    run.poll_until(&mut session, |e| {
+        matches!(e, DeviceEvent::Frp(FrpBody::ShotTrigger(_)))
+    });
+    let mark = device.sent().len();
+    run.hints(&mut session, &club(Club::Iron9));
+    run.hints(&mut session, &club(Club::SandWedge));
+    run.shot(&device, &mut session, &rest);
+    run.poll_for(&mut session, Duration::from_secs(1))
+        .expect("poll");
+    assert_eq!(club_writes(&device, mark), Vec::<i32>::new());
+    assert_eq!(session.club(), MevoClub::Wedge);
+}
+
+/// The Xi takes no club hint: its param 0x16 stays the shot type, and a
+/// club change sends nothing.
+#[test]
+fn a_club_hint_changes_nothing_on_an_xi() {
+    use flightrelay::Club;
+    let mut run = Run::new();
+    let mut mevo = driver(Config::default());
+    let device = FakeDevice::xi();
+    let mut session = run
+        .connect(&mut mevo, device.clone(), club(Club::SandWedge))
+        .expect("connect");
+    run.armed(&mut session);
+    assert_eq!(xi_club_type(&device), Some(1));
+    let mark = device.sent().len();
+    run.hints(&mut session, &club(Club::Driver));
+    run.poll_for(&mut session, Duration::from_secs(1))
+        .expect("poll");
+    assert!(
+        !device.sent()[mark..]
+            .iter()
+            .any(|f| matches!(f.type_id, 0xBF | 0xA5 | 0xB0)),
+        "{:?}",
+        &device.sent()[mark..]
+    );
+    assert!(logged(
+        &run.events,
+        Level::Debug,
+        "don't apply to the device"
+    ));
+}
+
+/// On a Mevo the camera starts with streaming (0x81 `[01 03]`) and PI
+/// param 0x02 is written as 0, for every camera config.
+#[test]
+fn a_mevo_starts_the_camera_streaming_and_writes_pi_param_2_as_zero() {
+    let mut run = Run::new();
+    let mut mevo = driver(Config::default());
+    let device = FakeDevice::mevo_plus();
+    let mut session = run
+        .connect(&mut mevo, device.clone(), full())
+        .expect("connect");
+    run.armed(&mut session);
+    run.action(&mut session, MevoAction::StartAlignment);
+    run.poll_for(&mut session, Duration::from_secs(1))
+        .expect("poll");
+    run.action(&mut session, MevoAction::StopAlignment);
+    run.armed(&mut session);
+    let sent = device.sent();
+    let to_pi = |t: u8| -> Vec<Vec<u8>> {
+        sent.iter()
+            .filter(|f| f.dest == BusAddr::Pi && f.type_id == t)
+            .map(|f| f.payload.clone())
+            .collect()
+    };
+    // Warmup, alignment and the warmup again.
+    assert_eq!(to_pi(0x82).len(), 3);
+    assert_eq!(to_pi(0x81), vec![vec![0x01, 0x03]; 3]);
+    assert_eq!(
+        to_pi(0xBF),
+        vec![vec![0x06, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]; 3]
+    );
+}

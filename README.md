@@ -206,11 +206,24 @@ a shot on a real X2.
 `MevoSettings` holds a full configuration: detection mode, ball type
 (param `0x06`), minimum track percentage as a fraction (written to param
 `0x0F`, whose exact use by the device is not yet confirmed), tee height in
-meters (param `0x26`) and the radar calibration. Build it with
-`MevoSettings::new`. It converts into
+meters (param `0x26`), the club in hand (param `0x16`, when set) and the
+radar calibration. Build it with `MevoSettings::new` and add the club with
+`with_club`. It converts into
 the `AvrSettings` that `BinaryClient::configure_avr` takes. For a mode change,
 send `AvrSettings::mode_only(mode)`: the device re-arms sooner after the mode
-alone than after a full parameter set. A `0x94` refusing a frame of the
+alone than after a full parameter set. For a change of club, send
+`BinaryClient::configure_club(club)`: the param `0x16` write alone, between
+config gates.
+
+Param `0x16` (INT24) is the category of the club in hand, which the device
+uses when it measures club data. `MevoClub` names the values:
+
+| Club | `MevoClub` | Param `0x16` |
+|---|---|---|
+| Driver | `Driver` | 0 |
+| Fairway wood, hybrid or iron | `WoodOrIron` | 1 |
+| Wedge | `Wedge` | 2 |
+| Putter, or no club known | `Other` | -1 | A `0x94` refusing a frame of the
 configuration ends that step: `BinaryClient` reports it as
 `BinaryEvent::StepRefused`, carrying the `0x94` frame, and carries on.
 
@@ -221,7 +234,9 @@ a Fusion configuration (`CamConfig::fusion_preset()`,
 does not finish within `CAMERA_SETUP_TIMEOUT` (8 s) ends with
 `BinaryEvent::CameraSetupUnfinished`, which names the step it stopped at; the
 session goes on with the next queued operation (the arm), and the camera stays
-as the device has it.
+as the device has it. Each camera configuration sends the config (`0x82`),
+reads it back (`0x83`), starts the camera with streaming (`0x81 [01 03]`) and
+writes PI param `0x02` = 0.
 
 ### Sign convention
 
@@ -304,7 +319,18 @@ mode), and re-arms it when a new turn's mode changes what is sent to the
 device (on the Xi, chipping and putting are one session). A turn without a
 mode keeps the mode the device has. Full swing runs in mode 9 (limited
 flight) or 8 (`environment = "outdoor"`); on the Xi, chipping and putting use
-the pitching shot type. The radar has no club or handedness setting.
+the pitching shot type. The device has no handedness setting.
+
+On a Mevo+ or Mevo Gen2 the driver also sets the club in hand from the
+turn's club (param `0x16`, see the table above): driver and mini driver 0,
+fairway woods, hybrids and irons 1, wedges (pitching, gap, sand, lob) 2, and
+the putter or no club -1. The connect writes it with the full settings; a
+turn whose club is in another category disarms the device, writes param
+`0x16` alone and re-arms it (a mode change in the same turn shares the disarm
+and re-arm), and one in the same category sends nothing. A change while a
+shot is open, or before the device is first armed, waits until the device is
+armed again. The Xi's param `0x16` is its shot type and the X2 is sent no
+param `0x16`; on those the turn's club does not apply.
 
 What it sends:
 

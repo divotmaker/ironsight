@@ -1040,12 +1040,54 @@ const MEVO_BALL_TYPE_ID: u8 = 0x06;
 const MEVO_TRACK_FRACTION_ID: u8 = 0x0F;
 /// Param 0x26: tee height in meters (FLOAT40).
 const MEVO_TEE_HEIGHT_ID: u8 = 0x26;
+/// Param 0x16: the club category in hand (INT24), see [`MevoClub`].
+const MEVO_CLUB_ID: u8 = 0x16;
+
+/// The category of the club in hand on a Mevo+ or Mevo Gen2, written as
+/// param 0x16 (INT24). The device uses it when it measures club data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum MevoClub {
+    /// The driver: param 0x16 = 0.
+    Driver,
+    /// A fairway wood, hybrid or iron: param 0x16 = 1.
+    WoodOrIron,
+    /// A wedge: param 0x16 = 2.
+    Wedge,
+    /// The putter, or no club known: param 0x16 = -1.
+    #[default]
+    Other,
+}
+
+impl MevoClub {
+    /// Value written to param 0x16.
+    #[must_use]
+    pub fn param_value(self) -> i32 {
+        match self {
+            Self::Driver => 0,
+            Self::WoodOrIron => 1,
+            Self::Wedge => 2,
+            Self::Other => -1,
+        }
+    }
+
+    /// The param 0x16 write.
+    #[must_use]
+    pub fn param(self) -> ParamValue {
+        ParamValue {
+            param_id: MEVO_CLUB_ID,
+            value: ParamData::Int24(self.param_value()),
+        }
+    }
+}
 
 /// Full configuration for a Mevo+ or Mevo Gen2: detection mode, ball type,
-/// minimum track percentage, tee height and radar calibration.
+/// minimum track percentage, tee height, the club in hand and radar
+/// calibration.
 ///
-/// Build one with [`MevoSettings::new`]; the fields stay public for
-/// reading and adjusting.
+/// Build one with [`MevoSettings::new`] and add the club with
+/// [`with_club`](Self::with_club); the fields stay public for reading and
+/// adjusting.
 ///
 /// Converts into [`AvrSettings`].
 /// [`BinaryClient::configure_avr`](crate::BinaryClient::configure_avr)
@@ -1057,13 +1099,15 @@ const MEVO_TEE_HEIGHT_ID: u8 = 0x26;
 /// | 0x06 | `ball_type` | INT24 |
 /// | 0x0F | `track_fraction` | FLOAT40 |
 /// | 0x26 | `tee_height_m` | FLOAT40 |
+/// | 0x16 | `club` ([`MevoClub::param_value`]), when set | INT24 |
 ///
 /// For a mode change, send [`AvrSettings::mode_only`] instead: the device
-/// re-arms sooner after the mode alone.
+/// re-arms sooner after the mode alone. For a change of club, send
+/// [`BinaryClient::configure_club`](crate::BinaryClient::configure_club).
 ///
 /// ```
-/// use ironsight::protocol::config::{MODE_LIMITED_FLIGHT, RadarCal};
-/// use ironsight::{AvrSettings, MevoSettings};
+/// use ironsight::protocol::config::{MODE_LIMITED_FLIGHT, ParamData, RadarCal};
+/// use ironsight::{AvrSettings, MevoClub, MevoSettings};
 ///
 /// let settings: AvrSettings = MevoSettings::new(
 ///     MODE_LIMITED_FLIGHT,
@@ -1072,8 +1116,11 @@ const MEVO_TEE_HEIGHT_ID: u8 = 0x26;
 ///     0.0381,
 ///     RadarCal { range_mm: 2438, height_mm: 0 },
 /// )
+/// .with_club(MevoClub::Driver)
 /// .into();
-/// assert_eq!(settings.params.len(), 3);
+/// assert_eq!(settings.params.len(), 4);
+/// assert_eq!(settings.params[3].param_id, 0x16);
+/// assert!(matches!(settings.params[3].value, ParamData::Int24(0)));
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -1088,6 +1135,8 @@ pub struct MevoSettings {
     pub track_fraction: f64,
     /// Tee height in meters, param 0x26.
     pub tee_height_m: f64,
+    /// The club in hand, param 0x16. `None` leaves param 0x16 unwritten.
+    pub club: Option<MevoClub>,
     /// Distance from the device to the ball and height of the hitting
     /// surface (0xA4).
     pub radar_cal: RadarCal,
@@ -1096,7 +1145,8 @@ pub struct MevoSettings {
 impl MevoSettings {
     /// A full configuration: detection mode (`config::MODE_*`), ball type
     /// (0 = standard, 1 = RCT), minimum track percentage as a fraction,
-    /// tee height in meters and radar calibration.
+    /// tee height in meters and radar calibration, with no club (param 0x16
+    /// is not written).
     #[must_use]
     pub fn new(
         mode: u8,
@@ -1110,14 +1160,22 @@ impl MevoSettings {
             ball_type,
             track_fraction,
             tee_height_m,
+            club: None,
             radar_cal,
         }
+    }
+
+    /// These settings with `club` in hand (param 0x16).
+    #[must_use]
+    pub fn with_club(mut self, club: MevoClub) -> Self {
+        self.club = Some(club);
+        self
     }
 
     /// The parameter writes, in the order they are sent.
     #[must_use]
     pub fn params(&self) -> Vec<ParamValue> {
-        vec![
+        let mut params = vec![
             ParamValue {
                 param_id: MEVO_BALL_TYPE_ID,
                 value: ParamData::Int24(i32::from(self.ball_type)),
@@ -1130,7 +1188,9 @@ impl MevoSettings {
                 param_id: MEVO_TEE_HEIGHT_ID,
                 value: ParamData::Float40(self.tee_height_m),
             },
-        ]
+        ];
+        params.extend(self.club.map(MevoClub::param));
+        params
     }
 }
 
@@ -1172,13 +1232,16 @@ enum AvrConfigStep {
 /// Sends the frames one at a time, each after the reply to the one before:
 /// a leading B0[01 00] gate, each parameter write followed by a B0 commit,
 /// the mode set and its commit, then the radar calibration and its commit.
-/// A 0x94 refusing the current step's command ends that step: the sequence
+/// A parameter write alone ([`params_only`](Self::params_only)) ends after
+/// the last parameter's commit. A 0x94 refusing the current step's command ends that step: the sequence
 /// carries on with the next frame, and the refusal is kept for
 /// [`take_refused()`](Self::take_refused). A step that gets no reply at all
 /// waits for the caller's timeout.
 pub(crate) struct AvrConfigSequencer {
     step: AvrConfigStep,
     settings: AvrSettings,
+    /// Whether the mode is set after the parameters.
+    set_mode: bool,
     /// The command the current step waits on a reply to.
     sent: Command,
     /// 0x94 that ended a step, not yet taken.
@@ -1188,6 +1251,23 @@ pub(crate) struct AvrConfigSequencer {
 impl AvrConfigSequencer {
     #[must_use]
     pub fn new(settings: AvrSettings) -> (Self, Vec<Action>) {
+        Self::start(settings, true)
+    }
+
+    /// The parameter writes alone, each followed by its commit, after the
+    /// leading gate: no mode set and no radar calibration. `params` is not
+    /// empty.
+    #[must_use]
+    pub fn params_only(params: Vec<ParamValue>) -> (Self, Vec<Action>) {
+        let settings = AvrSettings {
+            mode: 0,
+            params,
+            radar_cal: None,
+        };
+        Self::start(settings, false)
+    }
+
+    fn start(settings: AvrSettings, set_mode: bool) -> (Self, Vec<Action>) {
         // Send a leading B0[01 00] config-gate before any params: after a
         // disarm the device needs it to enter config mode before it accepts
         // the arm.
@@ -1195,6 +1275,7 @@ impl AvrConfigSequencer {
         let seq = Self {
             step: AvrConfigStep::WaitInitGateAck,
             settings,
+            set_mode,
             sent: gate.clone(),
             refused: None,
         };
@@ -1238,10 +1319,11 @@ impl AvrConfigSequencer {
                     Some(param(param_idx + 1)),
                 )
             }
-            // All params done — ModeSet.
-            AvrConfigStep::WaitParamCommitAck { .. } => {
+            // All params done — ModeSet, unless the params are all.
+            AvrConfigStep::WaitParamCommitAck { .. } if self.set_mode => {
                 (AvrConfigStep::WaitModeEcho, Some(mode_set))
             }
+            AvrConfigStep::WaitParamCommitAck { .. } => (AvrConfigStep::Done, None),
             AvrConfigStep::WaitModeEcho => (AvrConfigStep::WaitModeCommitAck, Some(commit())),
             AvrConfigStep::WaitModeCommitAck => match self.settings.radar_cal {
                 Some(ref cal) => (
@@ -1665,6 +1747,13 @@ impl Sequence for XiConfigSequencer {
 // Phase 5 — CameraConfigSequencer
 // ===========================================================================
 
+/// The camera start (0x81) state: start with streaming, `[01 03]`.
+const CAM_STATE_START: u8 = 0x03;
+/// PI param 0x02, written after the camera start (INT24).
+const PI_PARAM_02_ID: u8 = 0x02;
+/// The value written to PI param 0x02.
+const PI_PARAM_02: i32 = 0;
+
 #[derive(Debug)]
 enum CamConfigStep {
     WaitConfigAck,
@@ -1676,8 +1765,9 @@ enum CamConfigStep {
 
 /// Pollable state machine for camera configuration (Phase 5).
 ///
-/// Sends the camera config, reads it back, starts the camera and writes the
-/// PI keepalive parameter, each after the reply to the one before. A 0x94
+/// Sends the camera config, reads it back, starts the camera with
+/// streaming (0x81 `[01 03]`) and writes PI param 0x02 = 0, each after the
+/// reply to the one before. A 0x94
 /// refusing the step's command ends the sequence at that step
 /// ([`is_refused()`](Self::is_refused)); a step that gets no reply at all
 /// waits for the caller's timeout. Either way
@@ -1783,7 +1873,9 @@ impl Sequence for CameraConfigSequencer {
                 if let Message::CamConfig(_) = env.message {
                     return self.send(
                         CamConfigStep::WaitCamStateAck,
-                        Command::CamState(CamState { state: 0x01 }),
+                        Command::CamState(CamState {
+                            state: CAM_STATE_START,
+                        }),
                     );
                 }
                 vec![]
@@ -1793,8 +1885,8 @@ impl Sequence for CameraConfigSequencer {
                     return self.send(
                         CamConfigStep::WaitParamAck,
                         Command::ParamValue(ParamValue {
-                            param_id: 0x02,
-                            value: crate::protocol::config::ParamData::Int24(10),
+                            param_id: PI_PARAM_02_ID,
+                            value: ParamData::Int24(PI_PARAM_02),
                         }),
                     );
                 }

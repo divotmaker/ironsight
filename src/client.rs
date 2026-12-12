@@ -27,8 +27,8 @@ use crate::protocol::handshake::DeviceModel;
 use crate::protocol::status::{AvrStatus, DspStatus, PiStatus};
 use crate::seq::{
     self, Action, ArmSequencer, AvrConfigSequencer, AvrSequencer, AvrSettings, AvrSync,
-    CameraConfigSequencer, DisarmSequencer, DspSequencer, DspSync, PiSequencer, PiSync, Sequence,
-    ShotData, ShotDatum, ShotSequencer, XiConfigSequencer, XiSettings,
+    CameraConfigSequencer, DisarmSequencer, DspSequencer, DspSync, MevoClub, PiSequencer, PiSync,
+    Sequence, ShotData, ShotDatum, ShotSequencer, XiConfigSequencer, XiSettings,
 };
 
 // ---------------------------------------------------------------------------
@@ -120,6 +120,7 @@ pub struct StatusSnapshot {
 enum QueuedOp {
     Handshake,
     ConfigureAvr(AvrSettings),
+    ConfigureClub(MevoClub),
     ConfigureXi(XiSettings),
     ConfigureCam(CamConfig),
     Arm,
@@ -596,6 +597,19 @@ impl<S: Read + Write> BinaryClient<S> {
         self.queue.push_back(QueuedOp::ConfigureAvr(avr));
     }
 
+    /// Enqueue a change of the club in hand on a Mevo+ or Mevo Gen2: the
+    /// param 0x16 write alone ([`MevoClub::param`]), after a B0 `[01 00]`
+    /// gate and followed by its B0 `[01 00]` commit. No mode or radar
+    /// calibration is sent.
+    ///
+    /// If the device is armed when this operation starts executing, it is
+    /// disarmed first. Emits [`BinaryEvent::Disarmed`] (when it disarmed)
+    /// then [`BinaryEvent::Configured`]. Arm afterward with
+    /// [`arm()`](Self::arm).
+    pub fn configure_club(&mut self, club: MevoClub) {
+        self.queue.push_back(QueuedOp::ConfigureClub(club));
+    }
+
     /// Enqueue the Xi's configuration (see [`XiSettings`]).
     ///
     /// The first Xi configuration on a connection sends the connect-time
@@ -705,6 +719,18 @@ impl<S: Read + Write> BinaryClient<S> {
                     self.start_disarm()?;
                 } else {
                     let (seq, actions) = AvrConfigSequencer::new(avr_settings);
+                    for a in actions {
+                        seq::send_action(&mut self.conn, a)?;
+                    }
+                    self.active = Some(ActiveOp::Configure(ConfigurePhase::Avr(seq)));
+                }
+            }
+            QueuedOp::ConfigureClub(club) => {
+                if self.armed {
+                    self.queue.push_front(QueuedOp::ConfigureClub(club));
+                    self.start_disarm()?;
+                } else {
+                    let (seq, actions) = AvrConfigSequencer::params_only(vec![club.param()]);
                     for a in actions {
                         seq::send_action(&mut self.conn, a)?;
                     }

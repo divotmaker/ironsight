@@ -277,6 +277,12 @@ impl Config {
     /// height and radar calibration.
     #[must_use]
     pub fn mevo_settings(&self, mode: Mode) -> AvrSettings {
+        self.mevo_full_settings(mode).into()
+    }
+
+    /// [`mevo_settings`](Self::mevo_settings) before the conversion, with
+    /// no club.
+    pub(crate) fn mevo_full_settings(&self, mode: Mode) -> MevoSettings {
         let track = self.track_pct.unwrap_or(DEFAULT_TRACK_PCT);
         MevoSettings::new(
             self.mevo_mode(mode),
@@ -285,7 +291,6 @@ impl Config {
             self.tee_height.unwrap_or(DEFAULT_TEE_HEIGHT).as_meters(),
             self.radar_cal(),
         )
-        .into()
     }
 
     /// The Mevo+ or Gen2 settings for a mode change: the detection mode

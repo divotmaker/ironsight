@@ -763,11 +763,25 @@ Key writable parameters (APP &rarr; AVR):
 | 0x0026   | FLOAT40 | Driver tee height (meters)                 |
 | 0x0007   | INT24   | Processing flags (bitfield)                |
 | 0x0008   | INT24   | Trigger options; turns the club trigger on (club-only detection, mode 12) |
-| 0x0016   | INT24   | Club type (Xi shot type)                   |
+| 0x0016   | INT24   | Club type: the club category in hand (Mevo+, Gen2) or the shot type (Xi) |
 | 0x0025   | INT24   | Operation flags                            |
 
-`seq::MevoSettings` writes 0x0006, 0x000F and 0x0026 on the Mevo+ and Gen2.
-The Xi's parameters are listed in [SEQUENCE.md &sect;8.3](SEQUENCE.md#83-configuration).
+`seq::MevoSettings` writes 0x0006, 0x000F, 0x0026 and 0x0016 on the Mevo+ and
+Gen2. The Xi's parameters are listed in [SEQUENCE.md &sect;8.3](SEQUENCE.md#83-configuration).
+
+On the Mevo+ and Gen2, param 0x0016 is the category of the club in hand, which
+the device uses when it measures club data (`MevoClub`):
+
+| Value | Club |
+| ----- | ---- |
+| 0  | Driver |
+| 1  | Fairway wood, hybrid or iron |
+| 2  | Wedge |
+| -1 | Putter, or no club known (`FF FF FF`) |
+
+ironsight writes it with the full configuration at connect, and on a change of
+club to another category as the write alone (`B0 [01 00]`, `BF`, `B0 [01 00]`)
+between a disarm and a re-arm. The X2 is sent no param 0x0016.
 
 #### 0xA4 &mdash; RADAR_CAL (7 bytes)
 
@@ -938,6 +952,11 @@ Camera start/stop. Payload: `[01 XX]`.
 | PI &rarr; APP | 0x01 | Camera on                 |
 
 Timeout: 3 s, 6 retries.
+
+ironsight starts the camera with `[01 03]` after each camera configuration
+(0x82, read back with 0x83), then writes PI param 0x0002 = 0
+(`BF [06 00 00 02 00 00 00]`, acked `[02 12 3F]`). Only the Mevo+ and Gen2 have
+a camera; the Xi and X2 are sent neither.
 
 #### 0x82 &mdash; CAM_CONFIG (52 bytes)
 
